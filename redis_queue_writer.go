@@ -19,6 +19,15 @@ import (
 // RedisQueueWriter (producer) and RedisQueueConsumer (consumer).
 const DefaultFallbackQueueKey = "audit:fallback:queue"
 
+// maxQueuedEventSize is the largest serialized event the fallback queue carries. The
+// consumer drops anything larger, so the writer refuses it and the chain moves on.
+// 1 MB matches the HTTPWriter body limit.
+const maxQueuedEventSize = 1 << 20 // 1 MB
+
+// defaultPIIRetentionTTL bounds how long Redis keeps events (PII) in the fallback
+// queue and the dead-letter list.
+const defaultPIIRetentionTTL = 7 * 24 * time.Hour
+
 // MaxServiceNameLength is the longest service name, in characters (runes), that the
 // audit service stores (its service column is varchar(100)).
 const MaxServiceNameLength = 100
@@ -55,7 +64,7 @@ func DefaultRedisQueueWriterConfig() RedisQueueWriterConfig {
 	return RedisQueueWriterConfig{
 		QueueKey:     DefaultFallbackQueueKey,
 		MaxQueueSize: 10000,
-		QueueTTL:     7 * 24 * time.Hour, // 7 days — bounds PII retention in fallback queue
+		QueueTTL:     defaultPIIRetentionTTL, // bounds PII retention in fallback queue
 	}
 }
 
@@ -70,7 +79,7 @@ func (c *RedisQueueWriterConfig) Validate() {
 		c.MaxQueueSize = 10000
 	}
 	if c.QueueTTL == 0 {
-		c.QueueTTL = 7 * 24 * time.Hour
+		c.QueueTTL = defaultPIIRetentionTTL
 	}
 }
 
@@ -168,6 +177,10 @@ func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEv
 		data, err := json.Marshal(event)
 		if err != nil {
 			return fmt.Errorf("redis queue writer: failed to marshal event %s: %w", event.ID, err)
+		}
+		if len(data) > maxQueuedEventSize {
+			return fmt.Errorf("redis queue writer: event %s is %d bytes, exceeds the %d-byte queue limit",
+				event.ID, len(data), maxQueuedEventSize)
 		}
 		values[i] = data
 	}

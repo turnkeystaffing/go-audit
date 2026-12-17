@@ -19,8 +19,9 @@ import (
 // moves queued events it cannot deliver because their metadata.service is invalid.
 const DefaultFallbackDeadLetterKey = "audit:fallback:deadletter"
 
-// defaultDeadLetterTTL bounds PII retention in the dead-letter list, as QueueTTL does for the queue.
-const defaultDeadLetterTTL = 7 * 24 * time.Hour
+// deadLetterWriteTimeout bounds the dead-letter push, which runs even after the
+// consumer's context is canceled (the event is already off the queue).
+const deadLetterWriteTimeout = 5 * time.Second
 
 // RedisQueueConsumerConfig configures the RedisQueueConsumer.
 type RedisQueueConsumerConfig struct {
@@ -40,7 +41,7 @@ func DefaultRedisQueueConsumerConfig() RedisQueueConsumerConfig {
 		QueueKey:      DefaultFallbackQueueKey,
 		BRPOPTimeout:  2 * time.Second,
 		DeadLetterKey: DefaultFallbackDeadLetterKey,
-		DeadLetterTTL: defaultDeadLetterTTL,
+		DeadLetterTTL: defaultPIIRetentionTTL,
 	}
 }
 
@@ -51,7 +52,11 @@ func (c *RedisQueueConsumerConfig) Validate() error {
 	if c.BRPOPTimeout < 0 {
 		return fmt.Errorf("redis queue consumer: brpop timeout must not be negative")
 	}
-	if c.DeadLetterKey != "" && c.DeadLetterKey == c.QueueKey {
+	deadLetterKey := c.DeadLetterKey
+	if deadLetterKey == "" {
+		deadLetterKey = DefaultFallbackDeadLetterKey
+	}
+	if deadLetterKey == c.QueueKey {
 		return fmt.Errorf("redis queue consumer: dead-letter key must differ from the queue key")
 	}
 	return nil
@@ -90,7 +95,7 @@ func NewRedisQueueConsumer(cfg RedisQueueConsumerConfig, redisClient redis.Redis
 		cfg.DeadLetterKey = DefaultFallbackDeadLetterKey
 	}
 	if cfg.DeadLetterTTL == 0 {
-		cfg.DeadLetterTTL = defaultDeadLetterTTL
+		cfg.DeadLetterTTL = defaultPIIRetentionTTL
 	}
 	if err := cfg.Validate(); err != nil {
 		panic(fmt.Sprintf("NewRedisQueueConsumer: %v", err))
@@ -212,11 +217,10 @@ func (c *RedisQueueConsumer) drainOne(ctx context.Context) error {
 
 	// Defense-in-depth: reject oversized payloads before json.Unmarshal to prevent
 	// OOM from a compromised Redis or malicious producer. 1MB matches HTTPWriter body limit.
-	const maxEventSize = 1 << 20 // 1 MB
-	if len(result[1]) > maxEventSize {
+	if len(result[1]) > maxQueuedEventSize {
 		c.log.Error("redis queue consumer: event exceeds size limit, skipping",
 			"raw_length", len(result[1]),
-			"max_size", maxEventSize)
+			"max_size", maxQueuedEventSize)
 		return nil
 	}
 
@@ -263,6 +267,9 @@ func invalidServiceReason(metadata map[string]interface{}) string {
 // deadLetter moves a raw queued event to the dead-letter list and logs it at error level.
 // The event is already off the queue (BRPOP): when the push fails, it is logged and dropped.
 func (c *RedisQueueConsumer) deadLetter(ctx context.Context, raw, eventID, reason string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadLetterWriteTimeout)
+	defer cancel()
+
 	if _, err := c.redisClient.LPush(ctx, c.deadLetterKey, raw); err != nil {
 		c.log.Error("redis queue consumer: invalid service, dead-letter push failed, event dropped",
 			"event_id", eventID,

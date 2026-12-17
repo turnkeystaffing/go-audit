@@ -75,16 +75,17 @@ func NewProducerRouter(cfg ProducerRouterConfig, log *slog.Logger) (*ProducerRou
 
 	// --- RedisQueueWriter (tier 2: fallback) — only when Redis is available ---
 	// The Redis writer stamps the same service name the HTTPWriter sends, so an event
-	// is stored under one service whichever path delivers it.
+	// is stored under one service whichever path delivers it. Checked even without Redis,
+	// so a wrong name shows before Redis is turned on.
+	switch cfg.RedisQueue.ServiceName {
+	case "":
+		cfg.RedisQueue.ServiceName = cfg.HTTP.ServiceName
+	case cfg.HTTP.ServiceName:
+	default:
+		return nil, fmt.Errorf("producer router: RedisQueue.ServiceName differs from HTTP.ServiceName")
+	}
 	if cfg.RedisClient != nil {
 		cfg.RedisQueue.Validate()
-		switch cfg.RedisQueue.ServiceName {
-		case "":
-			cfg.RedisQueue.ServiceName = cfg.HTTP.ServiceName
-		case cfg.HTTP.ServiceName:
-		default:
-			return nil, fmt.Errorf("producer router: RedisQueue.ServiceName differs from HTTP.ServiceName")
-		}
 		redisWriter, redisErr := NewRedisQueueWriter(cfg.RedisQueue, cfg.RedisClient, log)
 		if redisErr != nil {
 			return nil, fmt.Errorf("producer router: redis queue writer: %w", redisErr)

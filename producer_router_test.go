@@ -189,12 +189,13 @@ func TestNewProducerRouter_RedisServiceNameDiffersFromHTTP_ReturnsError(t *testi
 	assert.Nil(t, pr)
 }
 
-func TestNewProducerRouter_NilRedisClient_IgnoresRedisServiceName(t *testing.T) {
+func TestNewProducerRouter_NilRedisClient_StillChecksRedisServiceName(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	cfg := testProducerRouterConfig(t)
 	cfg.RedisClient = nil
 	cfg.RedisQueue.ServiceName = "auth-service"
 
 	_, err := NewProducerRouter(cfg, log)
-	require.NoError(t, err, "without Redis no RedisQueueWriter is built, so its config is not checked")
+	require.EqualError(t, err, "producer router: RedisQueue.ServiceName differs from HTTP.ServiceName",
+		"a wrong name is reported before Redis is ever turned on")
 }

@@ -670,3 +670,22 @@ func TestRedisQueueWriter_WriteBatch_StampsService(t *testing.T) {
 		"the caller's ContextData map is unchanged")
 	assert.Nil(t, noMetadata.ContextData)
 }
+
+// --- Size limit after stamping (AIN-347 self-review) ---
+
+func TestRedisQueueWriter_WriteBatch_EventOverConsumerLimit_ReturnsError(t *testing.T) {
+	mock := newMockRedisWithErrors()
+	w := newTestWriter(t, mock)
+
+	// Just under the limit before the stamp; the stamp pushes it over.
+	big := createTestFinalEvent()
+	big.ContextData = map[string]interface{}{"blob": ""}
+	data, err := json.Marshal(big)
+	require.NoError(t, err)
+	big.ContextData["blob"] = strings.Repeat("x", maxQueuedEventSize-len(data)-5)
+
+	err = w.WriteBatch(context.Background(), []FinalAuditEvent{createTestFinalEvent(), big})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds")
+	assert.Equal(t, 0, mock.getLPushCount(), "nothing is pushed, so the chain can try the next writer")
+}
