@@ -19,8 +19,8 @@ import (
 // moves queued events it cannot deliver because their metadata.service is invalid.
 const DefaultFallbackDeadLetterKey = "audit:fallback:deadletter"
 
-// deadLetterWriteTimeout bounds the dead-letter push, which runs even after the
-// consumer's context is canceled (the event is already off the queue).
+// deadLetterWriteTimeout bounds each dead-letter command (push, then TTL), which run even
+// after the consumer's context is canceled (the event is already off the queue).
 const deadLetterWriteTimeout = 5 * time.Second
 
 // RedisQueueConsumerConfig configures the RedisQueueConsumer.
@@ -216,7 +216,7 @@ func (c *RedisQueueConsumer) drainOne(ctx context.Context) error {
 	}
 
 	// Defense-in-depth: reject oversized payloads before json.Unmarshal to prevent
-	// OOM from a compromised Redis or malicious producer. 1MB matches HTTPWriter body limit.
+	// OOM from a compromised Redis or malicious producer. The writer never queues one.
 	if len(result[1]) > maxQueuedEventSize {
 		c.log.Error("redis queue consumer: event exceeds size limit, skipping",
 			"raw_length", len(result[1]),
@@ -267,10 +267,11 @@ func invalidServiceReason(metadata map[string]interface{}) string {
 // deadLetter moves a raw queued event to the dead-letter list and logs it at error level.
 // The event is already off the queue (BRPOP): when the push fails, it is logged and dropped.
 func (c *RedisQueueConsumer) deadLetter(ctx context.Context, raw, eventID, reason string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadLetterWriteTimeout)
-	defer cancel()
-
-	if _, err := c.redisClient.LPush(ctx, c.deadLetterKey, raw); err != nil {
+	detached := context.WithoutCancel(ctx)
+	pushCtx, cancelPush := context.WithTimeout(detached, deadLetterWriteTimeout)
+	_, err := c.redisClient.LPush(pushCtx, c.deadLetterKey, raw)
+	cancelPush()
+	if err != nil {
 		c.log.Error("redis queue consumer: invalid service, dead-letter push failed, event dropped",
 			"event_id", eventID,
 			"reason", reason,
@@ -285,7 +286,9 @@ func (c *RedisQueueConsumer) deadLetter(ctx context.Context, raw, eventID, reaso
 		"dead_letter_key", c.deadLetterKey)
 
 	if c.deadLetterTTL > 0 {
-		if _, err := c.redisClient.Expire(ctx, c.deadLetterKey, c.deadLetterTTL); err != nil {
+		expireCtx, cancelExpire := context.WithTimeout(detached, deadLetterWriteTimeout)
+		defer cancelExpire()
+		if _, err := c.redisClient.Expire(expireCtx, c.deadLetterKey, c.deadLetterTTL); err != nil {
 			c.log.Warn("redis queue consumer: failed to set dead-letter TTL",
 				"error", err, "dead_letter_key", c.deadLetterKey, "ttl", c.deadLetterTTL)
 		}

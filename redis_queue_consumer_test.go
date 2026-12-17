@@ -689,15 +689,18 @@ type expireRecorder struct {
 	expires     map[string]time.Duration
 	failPushKey string
 	expireErr   error
+	deadlines   map[string]time.Duration // per command: time left on the context when it ran
+	pushDelay   time.Duration            // how long each LPUSH takes
 }
 
 func newExpireRecorder() *expireRecorder {
-	return &expireRecorder{MockRedisClient: pkgredis.NewMockRedisClient(), expires: map[string]time.Duration{}}
+	return &expireRecorder{MockRedisClient: pkgredis.NewMockRedisClient(), expires: map[string]time.Duration{}, deadlines: map[string]time.Duration{}}
 }
 
 func (r *expireRecorder) Expire(ctx context.Context, key string, ttl time.Duration) (bool, error) {
 	r.mu.Lock()
 	r.expires[key] = ttl
+	r.recordDeadline("EXPIRE", ctx)
 	expireErr := r.expireErr
 	r.mu.Unlock()
 	if expireErr != nil {
@@ -709,7 +712,10 @@ func (r *expireRecorder) Expire(ctx context.Context, key string, ttl time.Durati
 func (r *expireRecorder) LPush(ctx context.Context, key string, values ...interface{}) (int64, error) {
 	r.mu.Lock()
 	fail := key == r.failPushKey
+	r.recordDeadline("LPUSH "+key, ctx)
+	delay := r.pushDelay
 	r.mu.Unlock()
+	time.Sleep(delay)
 	if fail {
 		return 0, errRedis
 	}
@@ -717,6 +723,21 @@ func (r *expireRecorder) LPush(ctx context.Context, key string, values ...interf
 		return 0, err
 	}
 	return r.MockRedisClient.LPush(ctx, key, values...)
+}
+
+// recordDeadline notes the time left on ctx (-1 = no deadline). Caller holds r.mu.
+func (r *expireRecorder) recordDeadline(cmd string, ctx context.Context) {
+	left := time.Duration(-1)
+	if d, ok := ctx.Deadline(); ok {
+		left = time.Until(d)
+	}
+	r.deadlines[cmd] = left
+}
+
+func (r *expireRecorder) deadlineFor(cmd string) time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.deadlines[cmd]
 }
 
 func (r *expireRecorder) expireFor(key string) (time.Duration, bool) {
@@ -881,4 +902,18 @@ func TestRedisQueueConsumer_DeadLetterSurvivesCanceledContext(t *testing.T) {
 
 	assert.Equal(t, []string{"raw"}, client.GetListData(DefaultFallbackDeadLetterKey),
 		"an event already popped is still dead-lettered when the run context is canceled")
+}
+
+func TestRedisQueueConsumer_DeadLetterCommandsHaveOwnDeadline(t *testing.T) {
+	client := newExpireRecorder()
+	client.pushDelay = 1500 * time.Millisecond // a slow push must not eat EXPIRE's budget
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, &mockAuditLogger{}, bufTestLogger(nil))
+
+	consumer.deadLetter(context.Background(), "raw", uuid.New().String(), "metadata.service is missing")
+
+	for _, cmd := range []string{"LPUSH " + DefaultFallbackDeadLetterKey, "EXPIRE"} {
+		left := client.deadlineFor(cmd)
+		assert.Greater(t, left, deadLetterWriteTimeout-time.Second, "%s gets a fresh deadline", cmd)
+		assert.LessOrEqual(t, left, deadLetterWriteTimeout, "%s is bounded", cmd)
+	}
 }

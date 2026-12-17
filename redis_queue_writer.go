@@ -19,9 +19,9 @@ import (
 // RedisQueueWriter (producer) and RedisQueueConsumer (consumer).
 const DefaultFallbackQueueKey = "audit:fallback:queue"
 
-// maxQueuedEventSize is the largest serialized event the fallback queue carries. The
-// consumer drops anything larger, so the writer refuses it and the chain moves on.
-// 1 MB matches the HTTPWriter body limit.
+// maxQueuedEventSize is the largest serialized event the fallback queue carries: the
+// consumer drops anything larger, and the file fallback can't replay a line over 1 MB
+// either (FileReplayer's scanner limit), so the writer drops such an event itself.
 const maxQueuedEventSize = 1 << 20 // 1 MB
 
 // defaultPIIRetentionTTL bounds how long Redis keeps events (PII) in the fallback
@@ -165,8 +165,8 @@ func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEv
 	// Serialize each event to JSON, stamped with the producing service. The router
 	// shares ContextData with the caller (and with earlier writers in the chain), so the
 	// stamp goes on a copy: event is already a copy of the struct, its map is cloned.
-	values := make([]interface{}, len(events))
-	for i, event := range events {
+	values := make([]interface{}, 0, len(events))
+	for _, event := range events {
 		metadata := maps.Clone(event.ContextData)
 		if metadata == nil {
 			metadata = make(map[string]interface{}, 1)
@@ -178,11 +178,19 @@ func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEv
 		if err != nil {
 			return fmt.Errorf("redis queue writer: failed to marshal event %s: %w", event.ID, err)
 		}
+		// Dropped here rather than failing the batch: the rest of the batch would go to
+		// the file writer, whose replay stops at the same oversized line.
 		if len(data) > maxQueuedEventSize {
-			return fmt.Errorf("redis queue writer: event %s is %d bytes, exceeds the %d-byte queue limit",
-				event.ID, len(data), maxQueuedEventSize)
+			w.log.Error("redis queue writer: event exceeds the queue size limit, dropped",
+				"event_id", event.ID,
+				"size", len(data),
+				"max_size", maxQueuedEventSize)
+			continue
 		}
-		values[i] = data
+		values = append(values, data)
+	}
+	if len(values) == 0 {
+		return nil
 	}
 
 	// Push all events in a single atomic LPUSH

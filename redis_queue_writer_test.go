@@ -673,19 +673,53 @@ func TestRedisQueueWriter_WriteBatch_StampsService(t *testing.T) {
 
 // --- Size limit after stamping (AIN-347 self-review) ---
 
-func TestRedisQueueWriter_WriteBatch_EventOverConsumerLimit_ReturnsError(t *testing.T) {
+// eventOfStampedSize returns an event whose JSON, once stamped with testServiceName, is exactly size bytes.
+func eventOfStampedSize(t *testing.T, size int) FinalAuditEvent {
+	t.Helper()
+	e := createTestFinalEvent()
+	e.ContextData = map[string]interface{}{"blob": "", "service": testServiceName}
+	data, err := json.Marshal(e)
+	require.NoError(t, err)
+	e.ContextData = map[string]interface{}{"blob": strings.Repeat("x", size-len(data))}
+	return e
+}
+
+func TestRedisQueueWriter_WriteBatch_OversizedEvent_DroppedOthersQueued(t *testing.T) {
+	mock := newMockRedisWithErrors()
+	logBuf := &syncBuffer{}
+	w, err := NewRedisQueueWriter(withTestService(DefaultRedisQueueWriterConfig()), mock, bufTestLogger(logBuf))
+	require.NoError(t, err)
+
+	small := createTestFinalEvent()
+	big := eventOfStampedSize(t, maxQueuedEventSize+1) // over the limit only because of the stamp
+
+	require.NoError(t, w.WriteBatch(context.Background(), []FinalAuditEvent{small, big}),
+		"one oversized event must not send the whole batch to the next writer")
+
+	list := mock.GetListData("audit:fallback:queue")
+	require.Len(t, list, 1, "only the event the consumer can read is queued")
+	var queued FinalAuditEvent
+	require.NoError(t, json.Unmarshal([]byte(list[0]), &queued))
+	assert.Equal(t, small.ID, queued.ID)
+	assert.Regexp(t, `level=ERROR msg="redis queue writer: event exceeds the queue size limit, dropped" event_id=`+big.ID.String(), logBuf.String())
+}
+
+func TestRedisQueueWriter_WriteBatch_OnlyOversizedEvents_NothingPushed(t *testing.T) {
 	mock := newMockRedisWithErrors()
 	w := newTestWriter(t, mock)
 
-	// Just under the limit before the stamp; the stamp pushes it over.
-	big := createTestFinalEvent()
-	big.ContextData = map[string]interface{}{"blob": ""}
-	data, err := json.Marshal(big)
-	require.NoError(t, err)
-	big.ContextData["blob"] = strings.Repeat("x", maxQueuedEventSize-len(data)-5)
+	require.NoError(t, w.WriteBatch(context.Background(), []FinalAuditEvent{eventOfStampedSize(t, maxQueuedEventSize+1)}))
+	assert.Equal(t, 0, mock.getLPushCount())
+}
 
-	err = w.WriteBatch(context.Background(), []FinalAuditEvent{createTestFinalEvent(), big})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "exceeds")
-	assert.Equal(t, 0, mock.getLPushCount(), "nothing is pushed, so the chain can try the next writer")
+func TestRedisQueueWriter_WriteBatch_EventAtLimit_Queued(t *testing.T) {
+	mock := newMockRedisWithErrors()
+	w := newTestWriter(t, mock)
+
+	atLimit := eventOfStampedSize(t, maxQueuedEventSize)
+	require.NoError(t, w.WriteBatch(context.Background(), []FinalAuditEvent{atLimit}))
+
+	list := mock.GetListData("audit:fallback:queue")
+	require.Len(t, list, 1)
+	assert.Len(t, list[0], maxQueuedEventSize, "an event of exactly the limit is queued (the consumer accepts it)")
 }
