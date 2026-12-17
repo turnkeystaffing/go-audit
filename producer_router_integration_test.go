@@ -4,6 +4,7 @@ package audit
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	pkgredis "github.com/turnkeystaffing/go-redis"
@@ -132,4 +134,49 @@ func TestIntegration_ProducerRouter_ChainDispatch_HTTPAndRedisDown(t *testing.T)
 // via HTTP after recovery.
 func TestIntegration_ProducerRouter_RecoveryReplay(t *testing.T) {
 	t.Skip("TODO: wire up with testcontainers mock HTTP server for recovery scenario")
+}
+
+// TestIntegration_ProducerRouter_RedisFallbackStampsService verifies AIN-347 AC-7: with the
+// audit service unreachable, the event queued in Redis carries the router's service name in
+// metadata.service (replacing the app's), and the caller's ContextData map is unchanged.
+func TestIntegration_ProducerRouter_RedisFallbackStampsService(t *testing.T) {
+	rawClient := redis.NewClient(&redis.Options{Addr: sharedRedisAddr})
+	require.NoError(t, rawClient.Ping(context.Background()).Err(), "Redis container should be reachable")
+	client := pkgredis.NewPrefixedClient(rawClient, "test:"+uuid.New().String()[:8]+":")
+	t.Cleanup(func() { _ = client.Close() })
+
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	cfg := testIntegrationProducerConfig(t, "http://localhost:1", client) // connection refused
+	cfg.HTTP.ServiceName = "email-service"
+
+	pr, err := NewProducerRouter(cfg, log)
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, pr.Router.Start(ctx))
+
+	event := createIntegrationTestEvent(t)
+	event.ContextData = map[string]interface{}{"service": "app-service", "order_id": "o-1"}
+	callerMap := event.ContextData
+	require.NoError(t, pr.Router.Log(ctx, event))
+
+	require.Eventually(t, func() bool {
+		n, lenErr := client.LLen(ctx, DefaultFallbackQueueKey)
+		return lenErr == nil && n == 1
+	}, 10*time.Second, 50*time.Millisecond, "the event should fall back to the Redis queue")
+	require.NoError(t, pr.Router.Shutdown(ctx))
+
+	popped, err := client.BRPop(ctx, time.Second, DefaultFallbackQueueKey)
+	require.NoError(t, err)
+	require.Len(t, popped, 2)
+	var queued struct {
+		ID       uuid.UUID              `json:"id"`
+		Metadata map[string]interface{} `json:"metadata"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(popped[1]), &queued))
+	assert.Equal(t, event.ID, queued.ID)
+	assert.Equal(t, "email-service", queued.Metadata["service"])
+	assert.Equal(t, "o-1", queued.Metadata["order_id"])
+
+	assert.Equal(t, map[string]interface{}{"service": "app-service", "order_id": "o-1"}, callerMap,
+		"the caller's ContextData map is unchanged")
 }

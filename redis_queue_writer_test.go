@@ -639,3 +639,34 @@ func TestNewRedisQueueWriter_ServiceNameAt100Characters_Accepted(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, w)
 }
+
+// --- Service stamping (AIN-347 AC-7) ---
+
+func TestRedisQueueWriter_WriteBatch_StampsService(t *testing.T) {
+	mock := newMockRedisWithErrors()
+	w := newTestWriter(t, mock)
+
+	withAppService := createTestFinalEvent()
+	withAppService.ContextData = map[string]interface{}{"service": "app-set", "k": "v"}
+	callerMap := withAppService.ContextData
+	noMetadata := createTestFinalEvent()
+	noMetadata.ContextData = nil
+
+	require.NoError(t, w.WriteBatch(context.Background(), []FinalAuditEvent{withAppService, noMetadata}))
+
+	// LPUSH puts the last value at the head: index 1 is the first event.
+	list := mock.GetListData("audit:fallback:queue")
+	require.Len(t, list, 2)
+	var first, second map[string]interface{}
+	require.NoError(t, json.Unmarshal([]byte(list[1]), &first))
+	require.NoError(t, json.Unmarshal([]byte(list[0]), &second))
+
+	assert.Equal(t, map[string]interface{}{"service": testServiceName, "k": "v"}, first["metadata"],
+		"the writer's service replaces the app's, other keys are kept")
+	assert.Equal(t, map[string]interface{}{"service": testServiceName}, second["metadata"],
+		"an event without metadata gets one with the service")
+
+	assert.Equal(t, map[string]interface{}{"service": "app-set", "k": "v"}, callerMap,
+		"the caller's ContextData map is unchanged")
+	assert.Nil(t, noMetadata.ContextData)
+}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -152,9 +153,18 @@ func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEv
 		}
 	}
 
-	// Serialize each event to JSON
+	// Serialize each event to JSON, stamped with the producing service. The router
+	// shares ContextData with the caller (and with earlier writers in the chain), so the
+	// stamp goes on a copy: event is already a copy of the struct, its map is cloned.
 	values := make([]interface{}, len(events))
 	for i, event := range events {
+		metadata := maps.Clone(event.ContextData)
+		if metadata == nil {
+			metadata = make(map[string]interface{}, 1)
+		}
+		metadata["service"] = w.serviceName
+		event.ContextData = metadata
+
 		data, err := json.Marshal(event)
 		if err != nil {
 			return fmt.Errorf("redis queue writer: failed to marshal event %s: %w", event.ID, err)
