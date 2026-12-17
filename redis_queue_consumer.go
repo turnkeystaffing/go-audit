@@ -15,17 +15,32 @@ import (
 	"github.com/turnkeystaffing/go-redis"
 )
 
+// DefaultFallbackDeadLetterKey is the default Redis List key where RedisQueueConsumer
+// moves queued events it cannot deliver because their metadata.service is invalid.
+const DefaultFallbackDeadLetterKey = "audit:fallback:deadletter"
+
+// defaultDeadLetterTTL bounds PII retention in the dead-letter list, as QueueTTL does for the queue.
+const defaultDeadLetterTTL = 7 * 24 * time.Hour
+
 // RedisQueueConsumerConfig configures the RedisQueueConsumer.
 type RedisQueueConsumerConfig struct {
 	QueueKey     string        // Redis list key (default: "audit:fallback:queue")
 	BRPOPTimeout time.Duration // BRPOP blocking timeout (default: 2s — allows shutdown check)
+	// DeadLetterKey is the Redis list that receives events without a valid metadata.service
+	// (default: "audit:fallback:deadletter"; empty = default).
+	DeadLetterKey string
+	// DeadLetterTTL is set on the dead-letter list after each push, to bound PII retention
+	// (default: 7 days; 0 = default; negative = no expiry, not recommended).
+	DeadLetterTTL time.Duration
 }
 
 // DefaultRedisQueueConsumerConfig returns a config with sensible defaults.
 func DefaultRedisQueueConsumerConfig() RedisQueueConsumerConfig {
 	return RedisQueueConsumerConfig{
-		QueueKey:     DefaultFallbackQueueKey,
-		BRPOPTimeout: 2 * time.Second,
+		QueueKey:      DefaultFallbackQueueKey,
+		BRPOPTimeout:  2 * time.Second,
+		DeadLetterKey: DefaultFallbackDeadLetterKey,
+		DeadLetterTTL: defaultDeadLetterTTL,
 	}
 }
 
@@ -36,6 +51,9 @@ func (c *RedisQueueConsumerConfig) Validate() error {
 	if c.BRPOPTimeout < 0 {
 		return fmt.Errorf("redis queue consumer: brpop timeout must not be negative")
 	}
+	if c.DeadLetterKey != "" && c.DeadLetterKey == c.QueueKey {
+		return fmt.Errorf("redis queue consumer: dead-letter key must differ from the queue key")
+	}
 	return nil
 }
 
@@ -43,11 +61,13 @@ func (c *RedisQueueConsumerConfig) Validate() error {
 // fallback queue (written by RedisQueueWriter) and routes them through the AuditRouter.
 // It is a lifecycle component (Start/Shutdown), NOT an AuditWriter.
 type RedisQueueConsumer struct {
-	redisClient  redis.RedisClient
-	auditRouter  AuditLogger
-	queueKey     string
-	brpopTimeout time.Duration
-	log          *slog.Logger
+	redisClient   redis.RedisClient
+	auditRouter   AuditLogger
+	queueKey      string
+	brpopTimeout  time.Duration
+	deadLetterKey string
+	deadLetterTTL time.Duration
+	log           *slog.Logger
 
 	stopCh  chan struct{}
 	doneCh  chan struct{}
@@ -66,16 +86,28 @@ func NewRedisQueueConsumer(cfg RedisQueueConsumerConfig, redisClient redis.Redis
 		panic("NewRedisQueueConsumer: log cannot be nil")
 	}
 
+	if cfg.DeadLetterKey == "" {
+		cfg.DeadLetterKey = DefaultFallbackDeadLetterKey
+	}
+	if cfg.DeadLetterTTL == 0 {
+		cfg.DeadLetterTTL = defaultDeadLetterTTL
+	}
 	if err := cfg.Validate(); err != nil {
 		panic(fmt.Sprintf("NewRedisQueueConsumer: %v", err))
 	}
+	if cfg.DeadLetterTTL < 0 {
+		log.Warn("redis queue consumer: DeadLetterTTL disabled — PII may persist indefinitely in Redis",
+			"dead_letter_key", cfg.DeadLetterKey)
+	}
 
 	return &RedisQueueConsumer{
-		redisClient:  redisClient,
-		auditRouter:  router,
-		queueKey:     cfg.QueueKey,
-		brpopTimeout: cfg.BRPOPTimeout,
-		log:          log,
+		redisClient:   redisClient,
+		auditRouter:   router,
+		queueKey:      cfg.QueueKey,
+		brpopTimeout:  cfg.BRPOPTimeout,
+		deadLetterKey: cfg.DeadLetterKey,
+		deadLetterTTL: cfg.DeadLetterTTL,
+		log:           log,
 	}
 }
 
@@ -196,6 +228,13 @@ func (c *RedisQueueConsumer) drainOne(ctx context.Context) error {
 		return nil
 	}
 
+	// The audit service stores the service in a NOT NULL varchar(100) column: an event
+	// without a valid one would fail its whole write batch, so it is set aside instead.
+	if reason := invalidServiceReason(event.ContextData); reason != "" {
+		c.deadLetter(ctx, result[1], event.AuditEvent.ID.String(), reason)
+		return nil
+	}
+
 	if err := c.auditRouter.Log(ctx, &event.AuditEvent); err != nil {
 		c.log.Error("redis queue consumer: failed to route event",
 			"error", err,
@@ -203,6 +242,47 @@ func (c *RedisQueueConsumer) drainOne(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// invalidServiceReason returns why metadata.service can't be stored, or "" when it can.
+func invalidServiceReason(metadata map[string]interface{}) string {
+	value, ok := metadata["service"]
+	if !ok {
+		return "metadata.service is missing"
+	}
+	service, ok := value.(string)
+	if !ok {
+		return "metadata.service is not a string"
+	}
+	if err := validateServiceName(service); err != nil {
+		return "metadata.service: " + err.Error()
+	}
+	return ""
+}
+
+// deadLetter moves a raw queued event to the dead-letter list and logs it at error level.
+// The event is already off the queue (BRPOP): when the push fails, it is logged and dropped.
+func (c *RedisQueueConsumer) deadLetter(ctx context.Context, raw, eventID, reason string) {
+	if _, err := c.redisClient.LPush(ctx, c.deadLetterKey, raw); err != nil {
+		c.log.Error("redis queue consumer: invalid service, dead-letter push failed, event dropped",
+			"event_id", eventID,
+			"reason", reason,
+			"dead_letter_key", c.deadLetterKey,
+			"error", err)
+		return
+	}
+
+	c.log.Error("redis queue consumer: invalid service, event moved to dead-letter list",
+		"event_id", eventID,
+		"reason", reason,
+		"dead_letter_key", c.deadLetterKey)
+
+	if c.deadLetterTTL > 0 {
+		if _, err := c.redisClient.Expire(ctx, c.deadLetterKey, c.deadLetterTTL); err != nil {
+			c.log.Warn("redis queue consumer: failed to set dead-letter TTL",
+				"error", err, "dead_letter_key", c.deadLetterKey, "ttl", c.deadLetterTTL)
+		}
+	}
 }
 
 // Shutdown stops the consumer goroutine and waits for it to exit. Idempotent.
