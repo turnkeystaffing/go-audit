@@ -523,9 +523,9 @@ func TestRedisQueueConsumer_DrainOne_ContextCancelled(t *testing.T) {
 }
 
 func TestRedisQueueConsumer_DrainOne_OversizedEvent(t *testing.T) {
-	// Events over the limit (1 MB plus room for the service stamp) are rejected before
-	// json.Unmarshal (OOM prevention)
-	oversizedPayload := strings.Repeat("x", maxQueuedEventSize+1)
+	// Events over the limit (1 MiB plus 1 KiB for the service stamp) are rejected before
+	// json.Unmarshal (OOM prevention). The size is written out, so raising the limit fails here.
+	oversizedPayload := strings.Repeat("x", 1<<20+1<<10+1)
 	client := &oversizedResultClient{
 		MockRedisClient: pkgredis.NewMockRedisClient(),
 		payload:         oversizedPayload,
@@ -917,4 +917,23 @@ func TestRedisQueueConsumer_DeadLetterCommandsHaveOwnDeadline(t *testing.T) {
 		assert.Greater(t, left, deadLetterWriteTimeout-time.Second, "%s gets a fresh deadline", cmd)
 		assert.LessOrEqual(t, left, deadLetterWriteTimeout, "%s is bounded", cmd)
 	}
+}
+
+func TestRedisQueueConsumer_DrainOne_EventAtSizeLimit_Routed(t *testing.T) {
+	event := FinalAuditEvent{AuditEvent: AuditEvent{ID: uuid.New(), Action: "a", ContextData: map[string]interface{}{"service": "auth-service", "blob": ""}}}
+	data, err := json.Marshal(event)
+	require.NoError(t, err)
+	event.ContextData["blob"] = strings.Repeat("x", 1<<20+1<<10-len(data))
+	data, err = json.Marshal(event)
+	require.NoError(t, err)
+	require.Len(t, data, 1<<20+1<<10)
+
+	client := pkgredis.NewMockRedisClient()
+	_, err = client.LPush(context.Background(), "test:queue", string(data))
+	require.NoError(t, err)
+	router := &mockAuditLogger{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(nil))
+
+	require.NoError(t, consumer.drainOne(context.Background()))
+	require.Len(t, router.getEvents(), 1, "an event of exactly the limit is read")
 }
