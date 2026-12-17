@@ -523,8 +523,9 @@ func TestRedisQueueConsumer_DrainOne_ContextCancelled(t *testing.T) {
 }
 
 func TestRedisQueueConsumer_DrainOne_OversizedEvent(t *testing.T) {
-	// Events exceeding 1MB should be rejected before json.Unmarshal (OOM prevention)
-	oversizedPayload := strings.Repeat("x", 1<<20+1) // 1MB + 1 byte
+	// Events over the limit (1 MB plus room for the service stamp) are rejected before
+	// json.Unmarshal (OOM prevention)
+	oversizedPayload := strings.Repeat("x", maxQueuedEventSize+1)
 	client := &oversizedResultClient{
 		MockRedisClient: pkgredis.NewMockRedisClient(),
 		payload:         oversizedPayload,

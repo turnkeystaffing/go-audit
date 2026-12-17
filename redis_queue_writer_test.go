@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"strings"
@@ -671,55 +672,48 @@ func TestRedisQueueWriter_WriteBatch_StampsService(t *testing.T) {
 	assert.Nil(t, noMetadata.ContextData)
 }
 
-// --- Size limit after stamping (AIN-347 self-review) ---
+// --- Size headroom for the service stamp (AIN-347 self-review) ---
 
-// eventOfStampedSize returns an event whose JSON, once stamped with testServiceName, is exactly size bytes.
-func eventOfStampedSize(t *testing.T, size int) FinalAuditEvent {
+// eventOfUnstampedSize returns an event whose JSON, as the app hands it over (no stamp), is exactly size bytes.
+func eventOfUnstampedSize(t *testing.T, size int) FinalAuditEvent {
 	t.Helper()
 	e := createTestFinalEvent()
-	e.ContextData = map[string]interface{}{"blob": "", "service": testServiceName}
+	e.ContextData = map[string]interface{}{"blob": ""}
 	data, err := json.Marshal(e)
 	require.NoError(t, err)
-	e.ContextData = map[string]interface{}{"blob": strings.Repeat("x", size-len(data))}
+	e.ContextData["blob"] = strings.Repeat("x", size-len(data))
 	return e
 }
 
-func TestRedisQueueWriter_WriteBatch_OversizedEvent_DroppedOthersQueued(t *testing.T) {
-	mock := newMockRedisWithErrors()
-	logBuf := &syncBuffer{}
-	w, err := NewRedisQueueWriter(withTestService(DefaultRedisQueueWriterConfig()), mock, bufTestLogger(logBuf))
+// An event the consumer accepted before the stamp existed (up to 1 MiB) must still be
+// accepted with the largest stamp: 100 characters that JSON escapes to 6 bytes each.
+func TestRedisQueueWriter_StampedEventAtOldLimit_ConsumerRoutesIt(t *testing.T) {
+	client := pkgredis.NewMockRedisClient()
+	cfg := DefaultRedisQueueWriterConfig()
+	cfg.ServiceName = strings.Repeat("<", MaxServiceNameLength) // "\u003c" in JSON
+	w, err := NewRedisQueueWriter(cfg, client, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	require.NoError(t, err)
 
+	event := eventOfUnstampedSize(t, 1<<20)
+	require.NoError(t, w.WriteBatch(context.Background(), []FinalAuditEvent{event}))
+	queued := client.GetListData(DefaultFallbackQueueKey)
+	require.Len(t, queued, 1, "the writer never refuses or drops an event")
+	require.Greater(t, len(queued[0]), 1<<20, "the stamp makes it larger than 1 MiB")
+
+	router := &mockAuditLogger{}
+	consumer := NewRedisQueueConsumer(DefaultRedisQueueConsumerConfig(), client, router, bufTestLogger(nil))
+	require.NoError(t, consumer.drainOne(context.Background()))
+	require.Len(t, router.getEvents(), 1, "the consumer leaves room for the stamp")
+	assert.Equal(t, event.ID, router.getEvents()[0].ID)
+}
+
+func TestRedisQueueWriter_WriteBatch_LargeEvent_QueuedAsIs(t *testing.T) {
+	mock := newMockRedisWithErrors()
+	w := newTestWriter(t, mock)
+
+	big := eventOfUnstampedSize(t, 2<<20)
 	small := createTestFinalEvent()
-	big := eventOfStampedSize(t, maxQueuedEventSize+1) // over the limit only because of the stamp
-
 	require.NoError(t, w.WriteBatch(context.Background(), []FinalAuditEvent{small, big}),
-		"one oversized event must not send the whole batch to the next writer")
-
-	list := mock.GetListData("audit:fallback:queue")
-	require.Len(t, list, 1, "only the event the consumer can read is queued")
-	var queued FinalAuditEvent
-	require.NoError(t, json.Unmarshal([]byte(list[0]), &queued))
-	assert.Equal(t, small.ID, queued.ID)
-	assert.Regexp(t, `level=ERROR msg="redis queue writer: event exceeds the queue size limit, dropped" event_id=`+big.ID.String(), logBuf.String())
-}
-
-func TestRedisQueueWriter_WriteBatch_OnlyOversizedEvents_NothingPushed(t *testing.T) {
-	mock := newMockRedisWithErrors()
-	w := newTestWriter(t, mock)
-
-	require.NoError(t, w.WriteBatch(context.Background(), []FinalAuditEvent{eventOfStampedSize(t, maxQueuedEventSize+1)}))
-	assert.Equal(t, 0, mock.getLPushCount())
-}
-
-func TestRedisQueueWriter_WriteBatch_EventAtLimit_Queued(t *testing.T) {
-	mock := newMockRedisWithErrors()
-	w := newTestWriter(t, mock)
-
-	atLimit := eventOfStampedSize(t, maxQueuedEventSize)
-	require.NoError(t, w.WriteBatch(context.Background(), []FinalAuditEvent{atLimit}))
-
-	list := mock.GetListData("audit:fallback:queue")
-	require.Len(t, list, 1)
-	assert.Len(t, list[0], maxQueuedEventSize, "an event of exactly the limit is queued (the consumer accepts it)")
+		"size is the consumer's check, as before this change: the writer neither refuses nor drops")
+	assert.Len(t, mock.GetListData(DefaultFallbackQueueKey), 2)
 }

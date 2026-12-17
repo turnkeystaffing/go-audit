@@ -293,7 +293,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024) // 1MB max line — matches HTTPWriter body limit
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024) // 1MB max line (HTTPWriter has no request body limit; this bounds replay memory)
 	var batch []FinalAuditEvent
 	lineNum := 0
 	totalEvents := 0
