@@ -81,7 +81,7 @@ func TestRedisQueueConsumer_Integration_EndToEnd(t *testing.T) {
 	// Push events via RedisQueueWriter (producer side)
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	writerCfg := DefaultRedisQueueWriterConfig()
-	writer, err := NewRedisQueueWriter(writerCfg, client, log)
+	writer, err := NewRedisQueueWriter(withTestService(writerCfg), client, log)
 	require.NoError(t, err)
 
 	events := make([]FinalAuditEvent, 5)
@@ -124,7 +124,7 @@ func TestRedisQueueConsumer_Integration_FIFO(t *testing.T) {
 	// Push events with sequential actions: "event-0", "event-1", ... "event-9"
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	writerCfg := DefaultRedisQueueWriterConfig()
-	writer, err := NewRedisQueueWriter(writerCfg, client, log)
+	writer, err := NewRedisQueueWriter(withTestService(writerCfg), client, log)
 	require.NoError(t, err)
 
 	const count = 10
@@ -164,7 +164,7 @@ func TestRedisQueueConsumer_Integration_MalformedEvent(t *testing.T) {
 	// Push a valid event via writer
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	writerCfg := DefaultRedisQueueWriterConfig()
-	writer, err := NewRedisQueueWriter(writerCfg, client, log)
+	writer, err := NewRedisQueueWriter(withTestService(writerCfg), client, log)
 	require.NoError(t, err)
 
 	validEvent := createTestFinalEvent()
@@ -227,7 +227,7 @@ func TestRedisQueueConsumer_Integration_ProducerConsumerRoundTrip(t *testing.T) 
 	// Build a detailed event with all fields populated
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	writerCfg := DefaultRedisQueueWriterConfig()
-	writer, err := NewRedisQueueWriter(writerCfg, client, log)
+	writer, err := NewRedisQueueWriter(withTestService(writerCfg), client, log)
 	require.NoError(t, err)
 
 	original := createTestFinalEvent()

@@ -150,3 +150,51 @@ func TestNewProducerRouter_LifecycleStartShutdown(t *testing.T) {
 	require.NoError(t, pr.Replayer.Shutdown(ctx))
 	require.NoError(t, pr.Router.Shutdown(ctx))
 }
+
+// --- Redis writer service name (AIN-347) ---
+
+func TestNewProducerRouter_RedisServiceNameDefaultsToHTTPServiceName(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	cfg := testProducerRouterConfig(t)
+	cfg.HTTP.ServiceName = "email-service"
+
+	pr, err := NewProducerRouter(cfg, log)
+	require.NoError(t, err)
+
+	writers := pr.Router.GetWritersSnapshot()
+	require.Len(t, writers, 3)
+	redisWriter, ok := writers[1].(*RedisQueueWriter)
+	require.True(t, ok, "second writer should be the RedisQueueWriter")
+	assert.Equal(t, "email-service", redisWriter.serviceName)
+}
+
+func TestNewProducerRouter_RedisServiceNameSameAsHTTP_Accepted(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	cfg := testProducerRouterConfig(t)
+	cfg.HTTP.ServiceName = "email-service"
+	cfg.RedisQueue.ServiceName = "email-service"
+
+	_, err := NewProducerRouter(cfg, log)
+	require.NoError(t, err)
+}
+
+func TestNewProducerRouter_RedisServiceNameDiffersFromHTTP_ReturnsError(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	cfg := testProducerRouterConfig(t)
+	cfg.HTTP.ServiceName = "email-service"
+	cfg.RedisQueue.ServiceName = "auth-service"
+
+	pr, err := NewProducerRouter(cfg, log)
+	require.EqualError(t, err, "producer router: RedisQueue.ServiceName differs from HTTP.ServiceName")
+	assert.Nil(t, pr)
+}
+
+func TestNewProducerRouter_NilRedisClient_IgnoresRedisServiceName(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	cfg := testProducerRouterConfig(t)
+	cfg.RedisClient = nil
+	cfg.RedisQueue.ServiceName = "auth-service"
+
+	_, err := NewProducerRouter(cfg, log)
+	require.NoError(t, err, "without Redis no RedisQueueWriter is built, so its config is not checked")
+}

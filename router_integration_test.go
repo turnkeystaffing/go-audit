@@ -38,7 +38,7 @@ func TestLog_CriticalEvent_Integration_RejectionTiming(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = unreachableRedis.Close() })
 	redisClient := pkgredis.NewPrefixedClient(unreachableRedis, "test:unreachable:")
-	redisWriter, err := NewRedisQueueWriter(DefaultRedisQueueWriterConfig(), redisClient, log)
+	redisWriter, err := NewRedisQueueWriter(withTestService(DefaultRedisQueueWriterConfig()), redisClient, log)
 	require.NoError(t, err)
 
 	// Create router with network writers only (both will fail)

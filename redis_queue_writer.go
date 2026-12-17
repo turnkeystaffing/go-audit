@@ -3,10 +3,13 @@ package audit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	pkgredis "github.com/turnkeystaffing/go-redis"
 )
@@ -15,9 +18,32 @@ import (
 // RedisQueueWriter (producer) and RedisQueueConsumer (consumer).
 const DefaultFallbackQueueKey = "audit:fallback:queue"
 
+// MaxServiceNameLength is the longest service name, in characters (runes), that the
+// audit service stores (its service column is varchar(100)).
+const MaxServiceNameLength = 100
+
+var (
+	errServiceNameRequired = errors.New("service name is required")
+	errServiceNameTooLong  = fmt.Errorf("service name must be at most %d characters", MaxServiceNameLength)
+)
+
+// validateServiceName reports whether name can be stored as an event's service:
+// not empty or whitespace-only, and at most MaxServiceNameLength runes. The value
+// is checked as is, never trimmed.
+func validateServiceName(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return errServiceNameRequired
+	}
+	if utf8.RuneCountInString(name) > MaxServiceNameLength {
+		return errServiceNameTooLong
+	}
+	return nil
+}
+
 // RedisQueueWriterConfig configures the RedisQueueWriter.
 // Redis connection is injected via RedisClient, not configured here (per P3).
 type RedisQueueWriterConfig struct {
+	ServiceName  string        // Producer service name stamped into each queued event's metadata.service (required)
 	QueueKey     string        // Redis List key for fallback queue (default: "audit:fallback:queue")
 	MaxQueueSize int64         // Maximum queue length before rejecting writes (default: 10000, 0 = unlimited)
 	QueueTTL     time.Duration // TTL on the queue key to bound PII retention (default: 7 days, 0 = no expiry)
@@ -56,6 +82,7 @@ func (c *RedisQueueWriterConfig) Validate() {
 // When used with DispatchFanOut strategy, all writers receive events in parallel.
 type RedisQueueWriter struct {
 	redis        pkgredis.RedisClient
+	serviceName  string
 	queueKey     string
 	maxQueueSize int64
 	queueTTL     time.Duration
@@ -78,6 +105,10 @@ func NewRedisQueueWriter(cfg RedisQueueWriterConfig, redisClient pkgredis.RedisC
 	}
 	cfg.Validate()
 
+	if err := validateServiceName(cfg.ServiceName); err != nil {
+		return nil, fmt.Errorf("redis queue writer: %w", err)
+	}
+
 	if cfg.QueueTTL < 0 {
 		log.Warn("redis queue writer: QueueTTL disabled — PII may persist indefinitely in Redis",
 			"queue_key", cfg.QueueKey, "queue_ttl", cfg.QueueTTL)
@@ -85,6 +116,7 @@ func NewRedisQueueWriter(cfg RedisQueueWriterConfig, redisClient pkgredis.RedisC
 
 	return &RedisQueueWriter{
 		redis:        redisClient,
+		serviceName:  cfg.ServiceName,
 		queueKey:     cfg.QueueKey,
 		maxQueueSize: cfg.MaxQueueSize,
 		queueTTL:     cfg.QueueTTL,

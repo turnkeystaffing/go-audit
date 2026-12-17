@@ -33,7 +33,7 @@ func setupRedisWriter(t *testing.T) (*RedisQueueWriter, pkgredis.RedisClient) {
 	t.Cleanup(func() { _ = client.Close() })
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	w, err := NewRedisQueueWriter(DefaultRedisQueueWriterConfig(), client, log)
+	w, err := NewRedisQueueWriter(withTestService(DefaultRedisQueueWriterConfig()), client, log)
 	require.NoError(t, err)
 
 	return w, client

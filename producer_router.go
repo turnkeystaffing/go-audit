@@ -15,7 +15,7 @@ type ProducerRouterConfig struct {
 	HTTP          HTTPWriterConfig         // HTTPWriter configuration (BaseURL, ServiceName, etc.)
 	TokenProvider authclient.TokenProvider // OAuth token provider for HTTPWriter authentication
 	RedisClient   pkgredis.RedisClient     // Redis client for RedisQueueWriter (nil = skip Redis tier)
-	RedisQueue    RedisQueueWriterConfig   // RedisQueueWriter configuration (optional, defaults applied)
+	RedisQueue    RedisQueueWriterConfig   // RedisQueueWriter configuration (optional, defaults applied; ServiceName defaults to HTTP.ServiceName and must match it)
 	FileDir       string                   // FileWriter output directory (required)
 	FileReplay    FileReplayConfig         // FileReplayer configuration (optional, defaults from FileDir)
 	RouterConfig  *AuditConfig             // Pipeline config override (optional, defaults applied)
@@ -74,8 +74,17 @@ func NewProducerRouter(cfg ProducerRouterConfig, log *slog.Logger) (*ProducerRou
 	router.RegisterWriter(httpWriter, true)
 
 	// --- RedisQueueWriter (tier 2: fallback) — only when Redis is available ---
+	// The Redis writer stamps the same service name the HTTPWriter sends, so an event
+	// is stored under one service whichever path delivers it.
 	if cfg.RedisClient != nil {
 		cfg.RedisQueue.Validate()
+		switch cfg.RedisQueue.ServiceName {
+		case "":
+			cfg.RedisQueue.ServiceName = cfg.HTTP.ServiceName
+		case cfg.HTTP.ServiceName:
+		default:
+			return nil, fmt.Errorf("producer router: RedisQueue.ServiceName differs from HTTP.ServiceName")
+		}
 		redisWriter, redisErr := NewRedisQueueWriter(cfg.RedisQueue, cfg.RedisClient, log)
 		if redisErr != nil {
 			return nil, fmt.Errorf("producer router: redis queue writer: %w", redisErr)
