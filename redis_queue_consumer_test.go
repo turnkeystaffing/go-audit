@@ -692,6 +692,9 @@ type expireRecorder struct {
 	expireErr   error
 	deadlines   map[string]time.Duration // per command: time left on the context when it ran
 	pushDelay   time.Duration            // how long each LPUSH takes
+	// expireFinds counts down EXPIRE calls that find the key already expired: the list
+	// is deleted (its old TTL ran out right after the push) and EXPIRE returns false.
+	expireFinds int
 }
 
 func newExpireRecorder() *expireRecorder {
@@ -703,9 +706,17 @@ func (r *expireRecorder) Expire(ctx context.Context, key string, ttl time.Durati
 	r.expires[key] = ttl
 	r.recordDeadline("EXPIRE", ctx)
 	expireErr := r.expireErr
+	expired := r.expireFinds > 0
+	if expired {
+		r.expireFinds--
+	}
 	r.mu.Unlock()
 	if expireErr != nil {
 		return false, expireErr
+	}
+	if expired {
+		_, _ = r.MockRedisClient.Del(ctx, key)
+		return false, nil
 	}
 	return r.MockRedisClient.Expire(ctx, key, ttl)
 }
@@ -952,4 +963,35 @@ func TestNewRedisQueueConsumer_WarnsOnlyWhenDeadLetterTTLDisabled(t *testing.T) 
 	enabled := &syncBuffer{}
 	NewRedisQueueConsumer(defaultTestConfig(), pkgredis.NewMockRedisClient(), &mockAuditLogger{}, bufTestLogger(enabled))
 	assert.NotContains(t, enabled.String(), warning, "the default 7-day TTL doesn't warn")
+}
+
+func TestRedisQueueConsumer_DeadLetterListExpiresAfterPush_PushedAgain(t *testing.T) {
+	client := newExpireRecorder()
+	client.expireFinds = 1 // the list's old TTL runs out between LPUSH and EXPIRE
+	logBuf := &syncBuffer{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, &mockAuditLogger{}, bufTestLogger(logBuf))
+	id := uuid.New().String()
+
+	consumer.deadLetter(context.Background(), "raw", id, "metadata.service is missing")
+
+	assert.Equal(t, []string{"raw"}, client.GetListData(DefaultFallbackDeadLetterKey),
+		"an event lost with the expired list is pushed again")
+	ttl, ok := client.expireFor(DefaultFallbackDeadLetterKey)
+	require.True(t, ok)
+	assert.Equal(t, 7*24*time.Hour, ttl, "the new list gets its TTL")
+	assert.Equal(t, 1, strings.Count(logBuf.String(), "event moved to dead-letter list"), "logged once, after the TTL is set")
+}
+
+func TestRedisQueueConsumer_DeadLetterListKeepsExpiring_LoggedAsDropped(t *testing.T) {
+	client := newExpireRecorder()
+	client.expireFinds = 100 // never stays
+	logBuf := &syncBuffer{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, &mockAuditLogger{}, bufTestLogger(logBuf))
+	id := uuid.New().String()
+
+	consumer.deadLetter(context.Background(), "raw", id, "metadata.service is missing")
+
+	logs := logBuf.String()
+	assert.NotContains(t, logs, "event moved to dead-letter list", "never claims a move that didn't hold")
+	assert.Regexp(t, `level=ERROR msg="redis queue consumer: invalid service, dead-letter list expired before its TTL was set, event dropped" event_id=`+id, logs)
 }

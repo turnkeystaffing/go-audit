@@ -28,8 +28,13 @@ const maxQueuedEventSize = maxReplayLineSize + 1<<10
 
 // deadLetterWriteTimeout bounds each dead-letter command (push, then TTL), which run even
 // after the consumer's context is canceled (the event is already off the queue). A
-// shutdown can therefore wait up to twice this long for an event being dead-lettered.
+// shutdown can therefore wait up to 2 × deadLetterAttempts times this long for an event
+// being dead-lettered.
 const deadLetterWriteTimeout = 5 * time.Second
+
+// deadLetterAttempts is how many times an event is pushed when the dead-letter list
+// expires between the push and its TTL command (see deadLetter).
+const deadLetterAttempts = 2
 
 // RedisQueueConsumerConfig configures the RedisQueueConsumer.
 type RedisQueueConsumerConfig struct {
@@ -43,7 +48,8 @@ type RedisQueueConsumerConfig struct {
 	// events (which may hold PII) stay only while no new event arrives: every push resets
 	// it, and the list has no size cap, so a steady trickle keeps old entries. Limits:
 	// push and TTL are separate commands, so when the TTL command fails a new list has no
-	// expiry until the next successful push; a negative value sets no expiry but doesn't
+	// expiry until the next successful push (when the list expired between the two, the
+	// event is pushed again); a negative value sets no expiry but doesn't
 	// clear one already on the list, which still expires at its old deadline.
 	DeadLetterTTL time.Duration
 }
@@ -282,33 +288,52 @@ func invalidServiceReason(metadata map[string]interface{}) string {
 
 // deadLetter moves a raw queued event to the dead-letter list and logs it at error level.
 // The event is already off the queue (BRPOP): when the push fails, it is logged and dropped.
+// LPUSH keeps the list's existing TTL, so the list can expire between the push and EXPIRE,
+// taking the new event with it; EXPIRE then finds no key (false) and the push is repeated,
+// at most deadLetterAttempts times. "Moved" is logged only once the event is in a list
+// whose TTL is set (or when the TTL is disabled or its command fails).
 func (c *RedisQueueConsumer) deadLetter(ctx context.Context, raw, eventID, reason string) {
 	detached := context.WithoutCancel(ctx)
-	pushCtx, cancelPush := context.WithTimeout(detached, deadLetterWriteTimeout)
-	_, err := c.redisClient.LPush(pushCtx, c.deadLetterKey, raw)
-	cancelPush()
-	if err != nil {
-		c.log.Error("redis queue consumer: invalid service, dead-letter push failed, event dropped",
-			"event_id", eventID,
-			"reason", reason,
-			"dead_letter_key", c.deadLetterKey,
-			"error", err)
-		return
-	}
-
-	c.log.Error("redis queue consumer: invalid service, event moved to dead-letter list",
-		"event_id", eventID,
-		"reason", reason,
-		"dead_letter_key", c.deadLetterKey)
-
-	if c.deadLetterTTL > 0 {
-		expireCtx, cancelExpire := context.WithTimeout(detached, deadLetterWriteTimeout)
-		defer cancelExpire()
-		if _, err := c.redisClient.Expire(expireCtx, c.deadLetterKey, c.deadLetterTTL); err != nil {
-			c.log.Warn("redis queue consumer: failed to set dead-letter TTL",
-				"error", err, "dead_letter_key", c.deadLetterKey, "ttl", c.deadLetterTTL)
+	for attempt := 1; attempt <= deadLetterAttempts; attempt++ {
+		pushCtx, cancelPush := context.WithTimeout(detached, deadLetterWriteTimeout)
+		_, err := c.redisClient.LPush(pushCtx, c.deadLetterKey, raw)
+		cancelPush()
+		if err != nil {
+			c.log.Error("redis queue consumer: invalid service, dead-letter push failed, event dropped",
+				"event_id", eventID,
+				"reason", reason,
+				"dead_letter_key", c.deadLetterKey,
+				"error", err)
+			return
+		}
+		if c.deadLetterTTL <= 0 || c.setDeadLetterTTL(detached) {
+			c.log.Error("redis queue consumer: invalid service, event moved to dead-letter list",
+				"event_id", eventID,
+				"reason", reason,
+				"dead_letter_key", c.deadLetterKey)
+			return
 		}
 	}
+	c.log.Error("redis queue consumer: invalid service, dead-letter list expired before its TTL was set, event dropped",
+		"event_id", eventID,
+		"reason", reason,
+		"dead_letter_key", c.deadLetterKey,
+		"attempts", deadLetterAttempts)
+}
+
+// setDeadLetterTTL sets the dead-letter list's TTL. It returns false only when the list no
+// longer exists (it expired after the push); a failed command is logged and counts as set,
+// since the pushed event is still in the list.
+func (c *RedisQueueConsumer) setDeadLetterTTL(detached context.Context) bool {
+	expireCtx, cancelExpire := context.WithTimeout(detached, deadLetterWriteTimeout)
+	defer cancelExpire()
+	exists, err := c.redisClient.Expire(expireCtx, c.deadLetterKey, c.deadLetterTTL)
+	if err != nil {
+		c.log.Warn("redis queue consumer: failed to set dead-letter TTL",
+			"error", err, "dead_letter_key", c.deadLetterKey, "ttl", c.deadLetterTTL)
+		return true
+	}
+	return exists
 }
 
 // Shutdown stops the consumer goroutine and waits for it to exit. Idempotent.
