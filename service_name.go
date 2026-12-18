@@ -22,7 +22,7 @@ const ReservedServiceName = "audit-service"
 var (
 	ErrServiceNameRequired     = errors.New("service name is required")
 	ErrServiceNameTooLong      = fmt.Errorf("service name must be at most %d characters", MaxServiceNameLength)
-	ErrServiceNameControlChars = errors.New("service name must not contain control characters") // also format characters (Cf)
+	ErrServiceNameControlChars = errors.New("service name must not contain control or format characters")
 	ErrServiceNameReserved     = fmt.Errorf("service name %q is reserved for the audit service", ReservedServiceName)
 )
 
