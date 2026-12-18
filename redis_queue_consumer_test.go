@@ -844,7 +844,7 @@ func TestRedisQueueConsumer_DeadLetterPushFails_LogsAndContinues(t *testing.T) {
 	assert.Equal(t, goodID, router.getEvents()[0].ID)
 	assert.Empty(t, client.GetListData(DefaultFallbackDeadLetterKey))
 	logs := logBuf.String()
-	assert.Contains(t, logs, "dead-letter push failed")
+	assert.Regexp(t, `level=ERROR msg="redis queue consumer: invalid service, dead-letter push failed, event dropped" event_id=`+badID.String(), logs)
 	assert.Contains(t, logs, "event_id="+badID.String())
 	assert.Contains(t, logs, errRedis.Error())
 }
