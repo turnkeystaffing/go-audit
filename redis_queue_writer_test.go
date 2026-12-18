@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -135,7 +137,7 @@ func createTestFinalEvent() FinalAuditEvent {
 func newTestWriter(t *testing.T, redis pkgredis.RedisClient) *RedisQueueWriter {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	w, err := NewRedisQueueWriter(DefaultRedisQueueWriterConfig(), redis, log)
+	w, err := NewRedisQueueWriter(withTestService(DefaultRedisQueueWriterConfig()), redis, log)
 	require.NoError(t, err)
 	return w
 }
@@ -306,14 +308,14 @@ func TestRedisQueueWriter_Health_CacheInvalidation(t *testing.T) {
 
 func TestNewRedisQueueWriter_NilLogger_Panics(t *testing.T) {
 	assert.PanicsWithValue(t, "audit: logger is required", func() {
-		NewRedisQueueWriter(DefaultRedisQueueWriterConfig(), pkgredis.NewMockRedisClient(), nil)
+		NewRedisQueueWriter(withTestService(DefaultRedisQueueWriterConfig()), pkgredis.NewMockRedisClient(), nil)
 	})
 }
 
 func TestNewRedisQueueWriter_NilRedisClient_Panics(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	assert.PanicsWithValue(t, "audit: redis client is required", func() {
-		NewRedisQueueWriter(DefaultRedisQueueWriterConfig(), nil, log)
+		NewRedisQueueWriter(withTestService(DefaultRedisQueueWriterConfig()), nil, log)
 	})
 }
 
@@ -321,7 +323,7 @@ func TestNewRedisQueueWriter_DefaultConfig(t *testing.T) {
 	mock := pkgredis.NewMockRedisClient()
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
 
-	w, err := NewRedisQueueWriter(RedisQueueWriterConfig{}, mock, log)
+	w, err := NewRedisQueueWriter(withTestService(RedisQueueWriterConfig{}), mock, log)
 	require.NoError(t, err)
 	assert.Equal(t, "audit:fallback:queue", w.queueKey, "empty QueueKey should default")
 	assert.Equal(t, 7*24*time.Hour, w.queueTTL, "zero QueueTTL should default to 7 days")
@@ -393,7 +395,7 @@ func TestRedisQueueWriter_WriteBatch_QueueFull(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	cfg := RedisQueueWriterConfig{QueueKey: "audit:fallback:queue", MaxQueueSize: 5}
-	w, err := NewRedisQueueWriter(cfg, mock, log)
+	w, err := NewRedisQueueWriter(withTestService(cfg), mock, log)
 	require.NoError(t, err)
 
 	// Fill queue to capacity
@@ -412,7 +414,7 @@ func TestRedisQueueWriter_WriteBatch_QueueUnlimited(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	cfg := RedisQueueWriterConfig{QueueKey: "audit:fallback:queue", MaxQueueSize: 0}
-	w, err := NewRedisQueueWriter(cfg, mock, log)
+	w, err := NewRedisQueueWriter(withTestService(cfg), mock, log)
 	require.NoError(t, err)
 
 	// Should always succeed with unlimited queue
@@ -429,7 +431,7 @@ func TestRedisQueueWriter_WriteBatch_LLenError_ProceedsWithLPush(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	cfg := RedisQueueWriterConfig{QueueKey: "audit:fallback:queue", MaxQueueSize: 100}
-	w, err := NewRedisQueueWriter(cfg, mock, log)
+	w, err := NewRedisQueueWriter(withTestService(cfg), mock, log)
 	require.NoError(t, err)
 
 	// Inject LLen error — should warn but still proceed with LPUSH
@@ -452,7 +454,7 @@ func TestRedisQueueWriter_WriteBatch_CustomQueueKey(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	cfg := RedisQueueWriterConfig{QueueKey: "my:custom:queue"}
-	w, err := NewRedisQueueWriter(cfg, mock, log)
+	w, err := NewRedisQueueWriter(withTestService(cfg), mock, log)
 	require.NoError(t, err)
 
 	events := []FinalAuditEvent{createTestFinalEvent()}
@@ -513,7 +515,7 @@ func TestRedisQueueWriter_WriteBatch_SetsTTLAfterLPush(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	cfg := DefaultRedisQueueWriterConfig()
-	w, err := NewRedisQueueWriter(cfg, mock, log)
+	w, err := NewRedisQueueWriter(withTestService(cfg), mock, log)
 	require.NoError(t, err)
 
 	events := []FinalAuditEvent{createTestFinalEvent()}
@@ -533,7 +535,7 @@ func TestRedisQueueWriter_WriteBatch_NoTTLWhenNegative(t *testing.T) {
 
 	// QueueTTL<0 explicitly disables TTL (Validate() defaults 0 to 7 days)
 	cfg := RedisQueueWriterConfig{QueueKey: "audit:fallback:queue", QueueTTL: -1}
-	w, err := NewRedisQueueWriter(cfg, mock, log)
+	w, err := NewRedisQueueWriter(withTestService(cfg), mock, log)
 	require.NoError(t, err)
 
 	events := []FinalAuditEvent{createTestFinalEvent()}
@@ -549,7 +551,7 @@ func TestRedisQueueWriter_WriteBatch_ExpireError_NonFatal(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	cfg := DefaultRedisQueueWriterConfig()
-	w, err := NewRedisQueueWriter(cfg, mock, log)
+	w, err := NewRedisQueueWriter(withTestService(cfg), mock, log)
 	require.NoError(t, err)
 
 	events := []FinalAuditEvent{createTestFinalEvent()}
@@ -583,7 +585,7 @@ func TestRedisQueueWriter_WriteBatch_QueueAtExactCapacity(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	cfg := RedisQueueWriterConfig{QueueKey: "audit:fallback:queue", MaxQueueSize: 5}
-	w, err := NewRedisQueueWriter(cfg, mock, log)
+	w, err := NewRedisQueueWriter(withTestService(cfg), mock, log)
 	require.NoError(t, err)
 
 	// Fill queue to 4, then push 1 → total 5 == max → should succeed (strict > check)
@@ -602,4 +604,130 @@ func TestRedisQueueWriter_WriteBatch_QueueAtExactCapacity(t *testing.T) {
 	err = w.WriteBatch(context.Background(), []FinalAuditEvent{createTestFinalEvent()})
 	require.Error(t, err, "queue over capacity should be rejected")
 	assert.Contains(t, err.Error(), "queue capacity exceeded")
+}
+
+// --- Service name (AIN-347 AC-8) ---
+
+func TestNewRedisQueueWriter_InvalidServiceName_ReturnsError(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	tooLong := strings.Repeat("é", 101)
+
+	tests := []struct {
+		name    string
+		service string
+		wantErr string
+	}{
+		{"empty", "", "redis queue writer: service name is required"},
+		{"whitespace only", "  \t ", "redis queue writer: service name is required"},
+		{"over 100 characters", tooLong, "redis queue writer: service name must be at most 100 characters"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultRedisQueueWriterConfig()
+			cfg.ServiceName = tt.service
+			w, err := NewRedisQueueWriter(cfg, pkgredis.NewMockRedisClient(), log)
+			require.EqualError(t, err, tt.wantErr)
+			assert.Nil(t, w)
+		})
+	}
+}
+
+func TestNewRedisQueueWriter_ServiceNameAt100Characters_Accepted(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	cfg := DefaultRedisQueueWriterConfig()
+	cfg.ServiceName = strings.Repeat("a", 100) // the limit
+	w, err := NewRedisQueueWriter(cfg, pkgredis.NewMockRedisClient(), log)
+	require.NoError(t, err)
+	assert.NotNil(t, w)
+}
+
+// --- Service stamping (AIN-347 AC-7) ---
+
+func TestRedisQueueWriter_WriteBatch_StampsService(t *testing.T) {
+	mock := newMockRedisWithErrors()
+	w := newTestWriter(t, mock)
+
+	withAppService := createTestFinalEvent()
+	withAppService.ContextData = map[string]interface{}{"service": "app-set", "k": "v"}
+	callerMap := withAppService.ContextData
+	noMetadata := createTestFinalEvent()
+	noMetadata.ContextData = nil
+
+	require.NoError(t, w.WriteBatch(context.Background(), []FinalAuditEvent{withAppService, noMetadata}))
+
+	// LPUSH puts the last value at the head: index 1 is the first event.
+	list := mock.GetListData("audit:fallback:queue")
+	require.Len(t, list, 2)
+	var first, second map[string]interface{}
+	require.NoError(t, json.Unmarshal([]byte(list[1]), &first))
+	require.NoError(t, json.Unmarshal([]byte(list[0]), &second))
+
+	assert.Equal(t, map[string]interface{}{"service": testServiceName, "k": "v"}, first["metadata"],
+		"the writer's service replaces the app's, other keys are kept")
+	assert.Equal(t, map[string]interface{}{"service": testServiceName}, second["metadata"],
+		"an event without metadata gets one with the service")
+
+	assert.Equal(t, map[string]interface{}{"service": "app-set", "k": "v"}, callerMap,
+		"the caller's ContextData map is unchanged")
+	assert.Nil(t, noMetadata.ContextData)
+}
+
+// --- Size headroom for the service stamp (AIN-347 self-review) ---
+
+// eventOfUnstampedSize returns an event whose JSON, as the app hands it over (no stamp), is exactly size bytes.
+func eventOfUnstampedSize(t *testing.T, size int) FinalAuditEvent {
+	t.Helper()
+	e := createTestFinalEvent()
+	e.ContextData = map[string]interface{}{"blob": ""}
+	data, err := json.Marshal(e)
+	require.NoError(t, err)
+	e.ContextData["blob"] = strings.Repeat("x", size-len(data))
+	return e
+}
+
+// An event the consumer accepted before the stamp existed (up to 1 MiB) must still be
+// accepted with the largest stamp: 100 characters, none of them JSON-escaped.
+func TestRedisQueueWriter_StampedEventAtOldLimit_ConsumerRoutesIt(t *testing.T) {
+	client := pkgredis.NewMockRedisClient()
+	cfg := DefaultRedisQueueWriterConfig()
+	cfg.ServiceName = strings.Repeat("a", MaxServiceNameLength) // the longest stamp (no allowed character is JSON-escaped)
+	w, err := NewRedisQueueWriter(cfg, client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.NoError(t, err)
+
+	event := eventOfUnstampedSize(t, 1<<20)
+	require.NoError(t, w.WriteBatch(context.Background(), []FinalAuditEvent{event}))
+	queued := client.GetListData(DefaultFallbackQueueKey)
+	require.Len(t, queued, 1, "the writer never refuses or drops an event")
+	require.Greater(t, len(queued[0]), 1<<20, "the stamp makes it larger than 1 MiB")
+
+	router := &mockAuditLogger{}
+	consumer := NewRedisQueueConsumer(DefaultRedisQueueConsumerConfig(), client, router, bufTestLogger(nil))
+	require.NoError(t, consumer.drainOne(context.Background()))
+	require.Len(t, router.getEvents(), 1, "the consumer leaves room for the stamp")
+	assert.Equal(t, event.ID, router.getEvents()[0].ID)
+}
+
+func TestRedisQueueWriter_WriteBatch_LargeEvent_QueuedAsIs(t *testing.T) {
+	mock := newMockRedisWithErrors()
+	w := newTestWriter(t, mock)
+
+	big := eventOfUnstampedSize(t, 2<<20)
+	small := createTestFinalEvent()
+	require.NoError(t, w.WriteBatch(context.Background(), []FinalAuditEvent{small, big}),
+		"size is the consumer's check, as before this change: the writer neither refuses nor drops")
+	assert.Len(t, mock.GetListData(DefaultFallbackQueueKey), 2)
+}
+
+func TestNewRedisQueueWriter_RejectsServiceNamesTheAuditServiceRejects(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	for _, tc := range rejectedServiceNames {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultRedisQueueWriterConfig()
+			cfg.ServiceName = tc.service
+			w, err := NewRedisQueueWriter(cfg, pkgredis.NewMockRedisClient(), log)
+			require.ErrorIs(t, err, tc.err)
+			assert.Equal(t, "redis queue writer: "+tc.err.Error(), err.Error())
+			assert.Nil(t, w)
+		})
+	}
 }

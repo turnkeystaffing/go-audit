@@ -4,6 +4,7 @@ package audit
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -149,4 +150,97 @@ func TestNewProducerRouter_LifecycleStartShutdown(t *testing.T) {
 	// Shutdown in reverse order
 	require.NoError(t, pr.Replayer.Shutdown(ctx))
 	require.NoError(t, pr.Router.Shutdown(ctx))
+}
+
+// --- Redis writer service name (AIN-347) ---
+
+func TestNewProducerRouter_RedisServiceNameDefaultsToHTTPServiceName(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	cfg := testProducerRouterConfig(t)
+	cfg.HTTP.ServiceName = "email-service"
+
+	pr, err := NewProducerRouter(cfg, log)
+	require.NoError(t, err)
+
+	writers := pr.Router.GetWritersSnapshot()
+	require.Len(t, writers, 3)
+	redisWriter, ok := writers[1].(*RedisQueueWriter)
+	require.True(t, ok, "second writer should be the RedisQueueWriter")
+	assert.Equal(t, "email-service", redisWriter.serviceName)
+}
+
+func TestNewProducerRouter_RedisServiceNameSameAsHTTP_Accepted(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	cfg := testProducerRouterConfig(t)
+	cfg.HTTP.ServiceName = "email-service"
+	cfg.RedisQueue.ServiceName = "email-service"
+
+	_, err := NewProducerRouter(cfg, log)
+	require.NoError(t, err)
+}
+
+func TestNewProducerRouter_RedisServiceNameDiffersFromHTTP_ReturnsError(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	cfg := testProducerRouterConfig(t)
+	cfg.HTTP.ServiceName = "email-service"
+	cfg.RedisQueue.ServiceName = "auth-service"
+
+	pr, err := NewProducerRouter(cfg, log)
+	require.EqualError(t, err, "producer router: RedisQueue.ServiceName differs from HTTP.ServiceName")
+	assert.Nil(t, pr)
+}
+
+func TestNewProducerRouter_NilRedisClient_StillChecksRedisServiceName(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	cfg := testProducerRouterConfig(t)
+	cfg.RedisClient = nil
+	cfg.RedisQueue.ServiceName = "auth-service"
+
+	_, err := NewProducerRouter(cfg, log)
+	require.EqualError(t, err, "producer router: RedisQueue.ServiceName differs from HTTP.ServiceName",
+		"a wrong name is reported before Redis is ever turned on")
+}
+
+func TestNewProducerRouter_RejectsServiceNamesTheAuditServiceRejects(t *testing.T) {
+	// Both subtests stop at NewHTTPWriter, which checks HTTP.ServiceName before any Redis
+	// writer is built: redis=true shows the router refuses the name with Redis configured,
+	// not that the Redis writer's own check runs (that is
+	// TestNewRedisQueueWriter_RejectsServiceNamesTheAuditServiceRejects).
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	for _, tc := range rejectedServiceNames {
+		for _, withRedis := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/redis=%v", tc.name, withRedis), func(t *testing.T) {
+				cfg := testProducerRouterConfig(t)
+				cfg.HTTP.ServiceName = tc.service
+				if !withRedis {
+					cfg.RedisClient = nil
+				}
+				pr, err := NewProducerRouter(cfg, log)
+				require.ErrorIs(t, err, tc.err, "refused at startup, also without Redis (file replay sends through the HTTP writer)")
+				assert.Nil(t, pr)
+			})
+		}
+	}
+}
+
+func TestNewProducerRouter_RejectsInvalidExplicitRedisServiceName(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	for _, tc := range rejectedServiceNames {
+		if tc.service == "" {
+			continue // empty means "use HTTP.ServiceName"
+		}
+		for _, withRedis := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/redis=%v", tc.name, withRedis), func(t *testing.T) {
+				cfg := testProducerRouterConfig(t) // HTTP.ServiceName is valid
+				cfg.RedisQueue.ServiceName = tc.service
+				if !withRedis {
+					cfg.RedisClient = nil
+				}
+				pr, err := NewProducerRouter(cfg, log)
+				require.ErrorIs(t, err, tc.err, "the error names the rule, not only the mismatch")
+				assert.Equal(t, "producer router: RedisQueue.ServiceName: "+tc.err.Error(), err.Error())
+				assert.Nil(t, pr)
+			})
+		}
+	}
 }

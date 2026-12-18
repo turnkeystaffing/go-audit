@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sync"
 	"time"
 
@@ -15,9 +16,15 @@ import (
 // RedisQueueWriter (producer) and RedisQueueConsumer (consumer).
 const DefaultFallbackQueueKey = "audit:fallback:queue"
 
+// defaultPIIRetentionTTL is the default expiry of the fallback queue and the dead-letter
+// list, counted from the last push: each push resets it, so it does not bound how long
+// Redis keeps an event (PII) while pushes keep coming.
+const defaultPIIRetentionTTL = 7 * 24 * time.Hour
+
 // RedisQueueWriterConfig configures the RedisQueueWriter.
 // Redis connection is injected via RedisClient, not configured here (per P3).
 type RedisQueueWriterConfig struct {
+	ServiceName  string        // Producer service name stamped into each queued event's metadata.service (required)
 	QueueKey     string        // Redis List key for fallback queue (default: "audit:fallback:queue")
 	MaxQueueSize int64         // Maximum queue length before rejecting writes (default: 10000, 0 = unlimited)
 	QueueTTL     time.Duration // TTL on the queue key to bound PII retention (default: 7 days, 0 = no expiry)
@@ -28,7 +35,7 @@ func DefaultRedisQueueWriterConfig() RedisQueueWriterConfig {
 	return RedisQueueWriterConfig{
 		QueueKey:     DefaultFallbackQueueKey,
 		MaxQueueSize: 10000,
-		QueueTTL:     7 * 24 * time.Hour, // 7 days — bounds PII retention in fallback queue
+		QueueTTL:     defaultPIIRetentionTTL, // bounds PII retention in fallback queue
 	}
 }
 
@@ -43,7 +50,7 @@ func (c *RedisQueueWriterConfig) Validate() {
 		c.MaxQueueSize = 10000
 	}
 	if c.QueueTTL == 0 {
-		c.QueueTTL = 7 * 24 * time.Hour
+		c.QueueTTL = defaultPIIRetentionTTL
 	}
 }
 
@@ -56,6 +63,7 @@ func (c *RedisQueueWriterConfig) Validate() {
 // When used with DispatchFanOut strategy, all writers receive events in parallel.
 type RedisQueueWriter struct {
 	redis        pkgredis.RedisClient
+	serviceName  string
 	queueKey     string
 	maxQueueSize int64
 	queueTTL     time.Duration
@@ -78,6 +86,10 @@ func NewRedisQueueWriter(cfg RedisQueueWriterConfig, redisClient pkgredis.RedisC
 	}
 	cfg.Validate()
 
+	if err := ValidateServiceName(cfg.ServiceName); err != nil {
+		return nil, fmt.Errorf("redis queue writer: %w", err)
+	}
+
 	if cfg.QueueTTL < 0 {
 		log.Warn("redis queue writer: QueueTTL disabled — PII may persist indefinitely in Redis",
 			"queue_key", cfg.QueueKey, "queue_ttl", cfg.QueueTTL)
@@ -85,6 +97,7 @@ func NewRedisQueueWriter(cfg RedisQueueWriterConfig, redisClient pkgredis.RedisC
 
 	return &RedisQueueWriter{
 		redis:        redisClient,
+		serviceName:  cfg.ServiceName,
 		queueKey:     cfg.QueueKey,
 		maxQueueSize: cfg.MaxQueueSize,
 		queueTTL:     cfg.QueueTTL,
@@ -120,9 +133,18 @@ func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEv
 		}
 	}
 
-	// Serialize each event to JSON
+	// Serialize each event to JSON, stamped with the producing service. The router
+	// shares ContextData with the caller (and with earlier writers in the chain), so the
+	// stamp goes on a copy: event is already a copy of the struct, its map is cloned.
 	values := make([]interface{}, len(events))
 	for i, event := range events {
+		metadata := maps.Clone(event.ContextData)
+		if metadata == nil {
+			metadata = make(map[string]interface{}, 1)
+		}
+		metadata["service"] = w.serviceName
+		event.ContextData = metadata
+
 		data, err := json.Marshal(event)
 		if err != nil {
 			return fmt.Errorf("redis queue writer: failed to marshal event %s: %w", event.ID, err)

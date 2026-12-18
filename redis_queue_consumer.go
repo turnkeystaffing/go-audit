@@ -15,17 +15,52 @@ import (
 	"github.com/turnkeystaffing/go-redis"
 )
 
+// DefaultFallbackDeadLetterKey is the default Redis List key where RedisQueueConsumer
+// moves queued events it cannot deliver because their metadata.service is invalid.
+const DefaultFallbackDeadLetterKey = "audit:fallback:deadletter"
+
+// maxQueuedEventSize is the largest queued event the consumer reads: FileReplayer's line
+// limit (maxReplayLineSize, 1 MiB), which was the consumer's limit before producers stamped
+// metadata.service, plus 1 KiB for that stamp (at most MaxServiceNameLength characters,
+// none of which JSON escapes, plus the key: about 115 bytes). An event the consumer
+// accepted unstamped is still accepted stamped.
+const maxQueuedEventSize = maxReplayLineSize + 1<<10
+
+// deadLetterWriteTimeout bounds each dead-letter command (push, then TTL), which run even
+// after the consumer's context is canceled (the event is already off the queue). A
+// shutdown can therefore wait up to 2 × deadLetterAttempts times this long for an event
+// being dead-lettered.
+const deadLetterWriteTimeout = 5 * time.Second
+
+// deadLetterAttempts is how many times an event is pushed when the dead-letter list
+// expires between the push and its TTL command (see deadLetter).
+const deadLetterAttempts = 2
+
 // RedisQueueConsumerConfig configures the RedisQueueConsumer.
 type RedisQueueConsumerConfig struct {
 	QueueKey     string        // Redis list key (default: "audit:fallback:queue")
 	BRPOPTimeout time.Duration // BRPOP blocking timeout (default: 2s — allows shutdown check)
+	// DeadLetterKey is the Redis list that receives events without a valid metadata.service
+	// (default: "audit:fallback:deadletter"; empty = default).
+	DeadLetterKey string
+	// DeadLetterTTL is set on the whole dead-letter list after each push (default: 7 days;
+	// 0 = default; negative = no expiry, not recommended). It limits how long dead-lettered
+	// events (which may hold PII) stay only while no new event arrives: every push resets
+	// it, and the list has no size cap, so a steady trickle keeps old entries. Limits:
+	// push and TTL are separate commands, so when the TTL command fails a new list has no
+	// expiry until the next successful push (when the list expired between the two, the
+	// event is pushed again); a negative value sets no expiry but doesn't
+	// clear one already on the list, which still expires at its old deadline.
+	DeadLetterTTL time.Duration
 }
 
 // DefaultRedisQueueConsumerConfig returns a config with sensible defaults.
 func DefaultRedisQueueConsumerConfig() RedisQueueConsumerConfig {
 	return RedisQueueConsumerConfig{
-		QueueKey:     DefaultFallbackQueueKey,
-		BRPOPTimeout: 2 * time.Second,
+		QueueKey:      DefaultFallbackQueueKey,
+		BRPOPTimeout:  2 * time.Second,
+		DeadLetterKey: DefaultFallbackDeadLetterKey,
+		DeadLetterTTL: defaultPIIRetentionTTL,
 	}
 }
 
@@ -36,6 +71,13 @@ func (c *RedisQueueConsumerConfig) Validate() error {
 	if c.BRPOPTimeout < 0 {
 		return fmt.Errorf("redis queue consumer: brpop timeout must not be negative")
 	}
+	deadLetterKey := c.DeadLetterKey
+	if deadLetterKey == "" {
+		deadLetterKey = DefaultFallbackDeadLetterKey
+	}
+	if deadLetterKey == c.QueueKey {
+		return fmt.Errorf("redis queue consumer: dead-letter key must differ from the queue key")
+	}
 	return nil
 }
 
@@ -43,11 +85,13 @@ func (c *RedisQueueConsumerConfig) Validate() error {
 // fallback queue (written by RedisQueueWriter) and routes them through the AuditRouter.
 // It is a lifecycle component (Start/Shutdown), NOT an AuditWriter.
 type RedisQueueConsumer struct {
-	redisClient  redis.RedisClient
-	auditRouter  AuditLogger
-	queueKey     string
-	brpopTimeout time.Duration
-	log          *slog.Logger
+	redisClient   redis.RedisClient
+	auditRouter   AuditLogger
+	queueKey      string
+	brpopTimeout  time.Duration
+	deadLetterKey string
+	deadLetterTTL time.Duration
+	log           *slog.Logger
 
 	stopCh  chan struct{}
 	doneCh  chan struct{}
@@ -66,16 +110,28 @@ func NewRedisQueueConsumer(cfg RedisQueueConsumerConfig, redisClient redis.Redis
 		panic("NewRedisQueueConsumer: log cannot be nil")
 	}
 
+	if cfg.DeadLetterKey == "" {
+		cfg.DeadLetterKey = DefaultFallbackDeadLetterKey
+	}
+	if cfg.DeadLetterTTL == 0 {
+		cfg.DeadLetterTTL = defaultPIIRetentionTTL
+	}
 	if err := cfg.Validate(); err != nil {
 		panic(fmt.Sprintf("NewRedisQueueConsumer: %v", err))
 	}
+	if cfg.DeadLetterTTL < 0 {
+		log.Warn("redis queue consumer: DeadLetterTTL disabled — PII may persist indefinitely in Redis",
+			"dead_letter_key", cfg.DeadLetterKey)
+	}
 
 	return &RedisQueueConsumer{
-		redisClient:  redisClient,
-		auditRouter:  router,
-		queueKey:     cfg.QueueKey,
-		brpopTimeout: cfg.BRPOPTimeout,
-		log:          log,
+		redisClient:   redisClient,
+		auditRouter:   router,
+		queueKey:      cfg.QueueKey,
+		brpopTimeout:  cfg.BRPOPTimeout,
+		deadLetterKey: cfg.DeadLetterKey,
+		deadLetterTTL: cfg.DeadLetterTTL,
+		log:           log,
 	}
 }
 
@@ -179,12 +235,11 @@ func (c *RedisQueueConsumer) drainOne(ctx context.Context) error {
 	}
 
 	// Defense-in-depth: reject oversized payloads before json.Unmarshal to prevent
-	// OOM from a compromised Redis or malicious producer. 1MB matches HTTPWriter body limit.
-	const maxEventSize = 1 << 20 // 1 MB
-	if len(result[1]) > maxEventSize {
+	// OOM from a compromised Redis or malicious producer.
+	if len(result[1]) > maxQueuedEventSize {
 		c.log.Error("redis queue consumer: event exceeds size limit, skipping",
 			"raw_length", len(result[1]),
-			"max_size", maxEventSize)
+			"max_size", maxQueuedEventSize)
 		return nil
 	}
 
@@ -196,6 +251,17 @@ func (c *RedisQueueConsumer) drainOne(ctx context.Context) error {
 		return nil
 	}
 
+	// The audit service stores the service in a NOT NULL varchar(100) column: an event
+	// without a valid one would fail its whole write batch, so it is set aside instead.
+	// The same rule (ValidateServiceName) also sets aside names with other characters and
+	// the reserved audit-service name, which the audit service would refuse: kept for
+	// review, not dropped. A reserved-name event must not be replayed: it would be
+	// refused again.
+	if reason := invalidServiceReason(event.ContextData); reason != "" {
+		c.deadLetter(ctx, result[1], event.AuditEvent.ID.String(), reason)
+		return nil
+	}
+
 	if err := c.auditRouter.Log(ctx, &event.AuditEvent); err != nil {
 		c.log.Error("redis queue consumer: failed to route event",
 			"error", err,
@@ -203,6 +269,72 @@ func (c *RedisQueueConsumer) drainOne(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// invalidServiceReason returns why metadata.service can't be stored, or "" when it can.
+func invalidServiceReason(metadata map[string]interface{}) string {
+	value, ok := metadata["service"]
+	if !ok {
+		return "metadata.service is missing"
+	}
+	service, ok := value.(string)
+	if !ok {
+		return "metadata.service is not a string"
+	}
+	if err := ValidateServiceName(service); err != nil {
+		return "metadata.service: " + err.Error()
+	}
+	return ""
+}
+
+// deadLetter moves a raw queued event to the dead-letter list and logs it at error level.
+// The event is already off the queue (BRPOP): when the push fails, it is logged and dropped.
+// LPUSH keeps the list's existing TTL, so the list can expire between the push and EXPIRE,
+// taking the new event with it; EXPIRE then finds no key (false) and the push is repeated,
+// at most deadLetterAttempts times. "Moved" is logged only once the event is in a list
+// whose TTL is set (or when the TTL is disabled or its command fails).
+func (c *RedisQueueConsumer) deadLetter(ctx context.Context, raw, eventID, reason string) {
+	detached := context.WithoutCancel(ctx)
+	for attempt := 1; attempt <= deadLetterAttempts; attempt++ {
+		pushCtx, cancelPush := context.WithTimeout(detached, deadLetterWriteTimeout)
+		_, err := c.redisClient.LPush(pushCtx, c.deadLetterKey, raw)
+		cancelPush()
+		if err != nil {
+			c.log.Error("redis queue consumer: invalid service, dead-letter push failed, event dropped",
+				"event_id", eventID,
+				"reason", reason,
+				"dead_letter_key", c.deadLetterKey,
+				"error", err)
+			return
+		}
+		if c.deadLetterTTL <= 0 || c.setDeadLetterTTL(detached) {
+			c.log.Error("redis queue consumer: invalid service, event moved to dead-letter list",
+				"event_id", eventID,
+				"reason", reason,
+				"dead_letter_key", c.deadLetterKey)
+			return
+		}
+	}
+	c.log.Error("redis queue consumer: invalid service, dead-letter list expired before its TTL was set, event dropped",
+		"event_id", eventID,
+		"reason", reason,
+		"dead_letter_key", c.deadLetterKey,
+		"attempts", deadLetterAttempts)
+}
+
+// setDeadLetterTTL sets the dead-letter list's TTL. It returns false only when the list no
+// longer exists (it expired after the push); a failed command is logged and counts as set,
+// since the pushed event is still in the list.
+func (c *RedisQueueConsumer) setDeadLetterTTL(detached context.Context) bool {
+	expireCtx, cancelExpire := context.WithTimeout(detached, deadLetterWriteTimeout)
+	defer cancelExpire()
+	exists, err := c.redisClient.Expire(expireCtx, c.deadLetterKey, c.deadLetterTTL)
+	if err != nil {
+		c.log.Warn("redis queue consumer: failed to set dead-letter TTL",
+			"error", err, "dead_letter_key", c.deadLetterKey, "ttl", c.deadLetterTTL)
+		return true
+	}
+	return exists
 }
 
 // Shutdown stops the consumer goroutine and waits for it to exit. Idempotent.

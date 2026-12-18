@@ -7,12 +7,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -88,6 +90,13 @@ func pushEvent(t *testing.T, client *pkgredis.MockRedisClient, key string, event
 	finalEvent := FinalAuditEvent{
 		AuditEvent: *event,
 		EnrichedAt: time.Now(),
+	}
+	// Producers stamp metadata.service (RedisQueueWriter); do the same unless the test set one.
+	if _, ok := finalEvent.ContextData["service"]; !ok {
+		finalEvent.ContextData = map[string]interface{}{"service": testServiceName}
+		for k, v := range event.ContextData {
+			finalEvent.ContextData[k] = v
+		}
 	}
 	data, err := json.Marshal(finalEvent)
 	require.NoError(t, err)
@@ -515,8 +524,9 @@ func TestRedisQueueConsumer_DrainOne_ContextCancelled(t *testing.T) {
 }
 
 func TestRedisQueueConsumer_DrainOne_OversizedEvent(t *testing.T) {
-	// Events exceeding 1MB should be rejected before json.Unmarshal (OOM prevention)
-	oversizedPayload := strings.Repeat("x", 1<<20+1) // 1MB + 1 byte
+	// Events over the limit (1 MiB plus 1 KiB for the service stamp) are rejected before
+	// json.Unmarshal (OOM prevention). The size is written out, so raising the limit fails here.
+	oversizedPayload := strings.Repeat("x", 1<<20+1<<10+1)
 	client := &oversizedResultClient{
 		MockRedisClient: pkgredis.NewMockRedisClient(),
 		payload:         oversizedPayload,
@@ -670,4 +680,390 @@ func TestRedisQueueConsumer_StartShutdownStart_Cycle(t *testing.T) {
 	events := router.getEvents()
 	require.Len(t, events, 1)
 	assert.Equal(t, "cycle2", events[0].Action)
+}
+
+// --- Dead-letter for events without a valid service (AIN-347 AC-9) ---
+
+// expireRecorder wraps MockRedisClient to record Expire calls and fail LPUSH to one key.
+type expireRecorder struct {
+	*pkgredis.MockRedisClient
+	mu          sync.Mutex
+	expires     map[string]time.Duration
+	failPushKey string
+	expireErr   error
+	deadlines   map[string]time.Duration // per command: time left on the context when it ran
+	pushDelay   time.Duration            // how long each LPUSH takes
+	// expireFinds counts down EXPIRE calls that find the key already expired: the list
+	// is deleted (its old TTL ran out right after the push) and EXPIRE returns false.
+	expireFinds int
+	pushes      map[string]int // successful LPUSH calls per key
+	expireSets  map[string]int // EXPIRE calls per key that set a TTL
+}
+
+func newExpireRecorder() *expireRecorder {
+	return &expireRecorder{MockRedisClient: pkgredis.NewMockRedisClient(), expires: map[string]time.Duration{}, deadlines: map[string]time.Duration{}, pushes: map[string]int{}, expireSets: map[string]int{}}
+}
+
+func (r *expireRecorder) Expire(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	r.mu.Lock()
+	r.recordDeadline("EXPIRE", ctx)
+	expireErr := r.expireErr
+	expired := r.expireFinds > 0
+	if expired {
+		r.expireFinds--
+	}
+	r.mu.Unlock()
+	if expireErr != nil {
+		return false, expireErr
+	}
+	if expired {
+		_, _ = r.MockRedisClient.Del(ctx, key)
+		return false, nil
+	}
+	ok, err := r.MockRedisClient.Expire(ctx, key, ttl)
+	if ok {
+		r.mu.Lock()
+		r.expires[key] = ttl // only a TTL that was actually set
+		r.expireSets[key]++
+		r.mu.Unlock()
+	}
+	return ok, err
+}
+
+func (r *expireRecorder) LPush(ctx context.Context, key string, values ...interface{}) (int64, error) {
+	r.mu.Lock()
+	fail := key == r.failPushKey
+	r.recordDeadline("LPUSH "+key, ctx)
+	delay := r.pushDelay
+	r.mu.Unlock()
+	time.Sleep(delay)
+	if fail {
+		return 0, errRedis
+	}
+	if err := ctx.Err(); err != nil { // a real client fails a command on a canceled context
+		return 0, err
+	}
+	n, err := r.MockRedisClient.LPush(ctx, key, values...)
+	if err == nil {
+		r.mu.Lock()
+		r.pushes[key]++
+		r.mu.Unlock()
+	}
+	return n, err
+}
+
+func (r *expireRecorder) expireSetCount(key string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.expireSets[key]
+}
+
+func (r *expireRecorder) pushCount(key string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.pushes[key]
+}
+
+// recordDeadline notes the time left on ctx (-1 = no deadline). Caller holds r.mu.
+func (r *expireRecorder) recordDeadline(cmd string, ctx context.Context) {
+	left := time.Duration(-1)
+	if d, ok := ctx.Deadline(); ok {
+		left = time.Until(d)
+	}
+	r.deadlines[cmd] = left
+}
+
+func (r *expireRecorder) deadlineFor(cmd string) time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.deadlines[cmd]
+}
+
+func (r *expireRecorder) expireFor(key string) (time.Duration, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ttl, ok := r.expires[key]
+	return ttl, ok
+}
+
+// pushRaw queues a FinalAuditEvent with exactly the given metadata (nil = no metadata key).
+func pushRaw(t *testing.T, client *pkgredis.MockRedisClient, key string, metadata map[string]interface{}) (uuid.UUID, string) {
+	t.Helper()
+	event := FinalAuditEvent{AuditEvent: AuditEvent{ID: uuid.New(), Action: "test.action", ContextData: metadata}}
+	data, err := json.Marshal(event)
+	require.NoError(t, err)
+	_, err = client.LPush(context.Background(), key, string(data))
+	require.NoError(t, err)
+	return event.ID, string(data)
+}
+
+func TestRedisQueueConsumer_InvalidService_MovedToDeadLetter(t *testing.T) {
+	client := newExpireRecorder()
+	router := &mockAuditLogger{}
+	logBuf := &syncBuffer{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(logBuf))
+
+	const missing, notString = "metadata.service is missing", "metadata.service is not a string"
+	rule := func(err error) string { return "metadata.service: " + err.Error() }
+	type badEvent struct {
+		metadata map[string]interface{}
+		reason   string
+	}
+	bad := []badEvent{
+		{nil, missing}, // no metadata at all
+		{map[string]interface{}{"other": "x"}, missing},
+		{map[string]interface{}{"service": 42.0}, notString},
+		{map[string]interface{}{"service": nil}, notString}, // JSON null
+	}
+	// Every name the producers refuse is dead-lettered too, with the same rule (AC-15, AC-18).
+	for _, tc := range rejectedServiceNames {
+		bad = append(bad, badEvent{map[string]interface{}{"service": tc.service}, rule(tc.err)})
+	}
+	var badIDs []uuid.UUID
+	var badPayloads []string
+	for _, tc := range bad {
+		id, raw := pushRaw(t, client.MockRedisClient, "test:queue", tc.metadata)
+		badIDs = append(badIDs, id)
+		badPayloads = append(badPayloads, raw)
+	}
+	good := map[uuid.UUID]string{}
+	for _, service := range []string{
+		strings.Repeat("a", 100), // the limit
+		"my.service_1",
+	} {
+		id, _ := pushRaw(t, client.MockRedisClient, "test:queue", map[string]interface{}{"service": service})
+		good[id] = service
+	}
+
+	ctx := context.Background()
+	require.NoError(t, consumer.Start(ctx))
+	require.Eventually(t, func() bool {
+		return len(router.getEvents()) == len(good) && len(client.GetListData(DefaultFallbackDeadLetterKey)) == len(bad)
+	}, 2*time.Second, 10*time.Millisecond)
+	require.NoError(t, consumer.Shutdown(ctx))
+
+	routed := router.getEvents()
+	require.Len(t, routed, len(good), "the valid events are still delivered")
+	for _, ev := range routed {
+		assert.Equal(t, good[ev.ID], ev.ContextData["service"], "delivered unchanged")
+	}
+
+	assert.ElementsMatch(t, badPayloads, client.GetListData(DefaultFallbackDeadLetterKey),
+		"each invalid event is moved as it was queued")
+	logs := logBuf.String()
+	for i, id := range badIDs {
+		// slog's text handler quotes a value with spaces as strconv.Quote does.
+		want := `level=ERROR msg="redis queue consumer: invalid service, event moved to dead-letter list" event_id=` +
+			id.String() + " reason=" + strconv.Quote(bad[i].reason)
+		assert.Contains(t, logs, want, "event %d logs its id and why", i)
+	}
+
+	ttl, ok := client.expireFor(DefaultFallbackDeadLetterKey)
+	require.True(t, ok, "the dead-letter list gets a TTL")
+	assert.Equal(t, 7*24*time.Hour, ttl)
+	assert.Equal(t, len(bad), client.pushCount(DefaultFallbackDeadLetterKey), "one push per invalid event")
+	assert.Equal(t, len(bad), client.expireSetCount(DefaultFallbackDeadLetterKey), "each push resets the TTL")
+}
+
+func TestRedisQueueConsumer_DeadLetterTTLDisabled_NoExpire(t *testing.T) {
+	client := newExpireRecorder()
+	router := &mockAuditLogger{}
+	cfg := defaultTestConfig()
+	cfg.DeadLetterTTL = -1
+	consumer := NewRedisQueueConsumer(cfg, client, router, bufTestLogger(nil))
+
+	pushRaw(t, client.MockRedisClient, "test:queue", nil)
+	ctx := context.Background()
+	require.NoError(t, consumer.Start(ctx))
+	require.Eventually(t, func() bool {
+		return len(client.GetListData(DefaultFallbackDeadLetterKey)) == 1
+	}, 2*time.Second, 10*time.Millisecond)
+	require.NoError(t, consumer.Shutdown(ctx))
+
+	_, ok := client.expireFor(DefaultFallbackDeadLetterKey)
+	assert.False(t, ok)
+}
+
+func TestRedisQueueConsumer_DeadLetterPushFails_LogsAndContinues(t *testing.T) {
+	client := newExpireRecorder()
+	client.failPushKey = DefaultFallbackDeadLetterKey
+	router := &mockAuditLogger{}
+	logBuf := &syncBuffer{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(logBuf))
+
+	badID, _ := pushRaw(t, client.MockRedisClient, "test:queue", map[string]interface{}{"service": ""})
+	goodID, _ := pushRaw(t, client.MockRedisClient, "test:queue", map[string]interface{}{"service": "auth-service"})
+
+	ctx := context.Background()
+	require.NoError(t, consumer.Start(ctx))
+	require.Eventually(t, func() bool { return len(router.getEvents()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	require.NoError(t, consumer.Shutdown(ctx))
+
+	assert.Equal(t, goodID, router.getEvents()[0].ID)
+	assert.Empty(t, client.GetListData(DefaultFallbackDeadLetterKey))
+	logs := logBuf.String()
+	assert.Regexp(t, `level=ERROR msg="redis queue consumer: invalid service, dead-letter push failed, event dropped" event_id=`+badID.String(), logs)
+	assert.Contains(t, logs, "event_id="+badID.String())
+	assert.Contains(t, logs, errRedis.Error())
+}
+
+func TestRedisQueueConsumer_DeadLetterConfigDefaults(t *testing.T) {
+	cfg := DefaultRedisQueueConsumerConfig()
+	assert.Equal(t, "audit:fallback:deadletter", cfg.DeadLetterKey)
+	assert.Equal(t, 7*24*time.Hour, cfg.DeadLetterTTL)
+
+	// A config without them (struct literal) gets the same defaults.
+	c := NewRedisQueueConsumer(RedisQueueConsumerConfig{QueueKey: "q"}, pkgredis.NewMockRedisClient(), &mockAuditLogger{}, bufTestLogger(nil))
+	assert.Equal(t, "audit:fallback:deadletter", c.deadLetterKey)
+	assert.Equal(t, 7*24*time.Hour, c.deadLetterTTL)
+}
+
+func TestRedisQueueConsumer_DeadLetterKeySameAsQueue_Invalid(t *testing.T) {
+	cfg := RedisQueueConsumerConfig{QueueKey: "q", DeadLetterKey: "q"}
+	assert.EqualError(t, cfg.Validate(), "redis queue consumer: dead-letter key must differ from the queue key")
+}
+
+func TestRedisQueueConsumer_DeadLetterExpireFails_WarnsAndContinues(t *testing.T) {
+	client := newExpireRecorder()
+	client.expireErr = errors.New("READONLY")
+	router := &mockAuditLogger{}
+	logBuf := &syncBuffer{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(logBuf))
+
+	badID, badRaw := pushRaw(t, client.MockRedisClient, "test:queue", nil)
+	goodID, _ := pushRaw(t, client.MockRedisClient, "test:queue", map[string]interface{}{"service": "auth-service"})
+
+	ctx := context.Background()
+	require.NoError(t, consumer.Start(ctx))
+	require.Eventually(t, func() bool { return len(router.getEvents()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	require.NoError(t, consumer.Shutdown(ctx))
+
+	assert.Equal(t, goodID, router.getEvents()[0].ID)
+	assert.Equal(t, []string{badRaw}, client.GetListData(DefaultFallbackDeadLetterKey), "the event stays dead-lettered")
+	logs := logBuf.String()
+	assert.Regexp(t, `level=WARN msg="redis queue consumer: failed to set dead-letter TTL" error=READONLY`, logs)
+	assert.Regexp(t, `level=ERROR msg="redis queue consumer: invalid service, event moved to dead-letter list" event_id=`+badID.String(), logs,
+		"a failed TTL command doesn't undo the move")
+	assert.NotContains(t, logs, "event dropped")
+	assert.Equal(t, 1, client.pushCount(DefaultFallbackDeadLetterKey), "an EXPIRE error is not retried as a lost list")
+}
+
+func TestRedisQueueConsumer_QueueKeyIsDefaultDeadLetterKey_Invalid(t *testing.T) {
+	cfg := RedisQueueConsumerConfig{QueueKey: DefaultFallbackDeadLetterKey}
+	assert.EqualError(t, cfg.Validate(), "redis queue consumer: dead-letter key must differ from the queue key")
+	assert.Panics(t, func() {
+		NewRedisQueueConsumer(cfg, pkgredis.NewMockRedisClient(), &mockAuditLogger{}, bufTestLogger(nil))
+	})
+}
+
+func TestRedisQueueConsumer_DeadLetterSurvivesCanceledContext(t *testing.T) {
+	client := newExpireRecorder()
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, &mockAuditLogger{}, bufTestLogger(nil))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	consumer.deadLetter(ctx, "raw", uuid.New().String(), "metadata.service is missing")
+
+	assert.Equal(t, []string{"raw"}, client.GetListData(DefaultFallbackDeadLetterKey),
+		"an event already popped is still dead-lettered when the run context is canceled")
+}
+
+func TestRedisQueueConsumer_DeadLetterCommandsHaveOwnDeadline(t *testing.T) {
+	client := newExpireRecorder()
+	client.pushDelay = 1500 * time.Millisecond // a slow push must not eat EXPIRE's budget
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, &mockAuditLogger{}, bufTestLogger(nil))
+
+	consumer.deadLetter(context.Background(), "raw", uuid.New().String(), "metadata.service is missing")
+
+	for _, cmd := range []string{"LPUSH " + DefaultFallbackDeadLetterKey, "EXPIRE"} {
+		left := client.deadlineFor(cmd)
+		assert.Greater(t, left, deadLetterWriteTimeout-time.Second, "%s gets a fresh deadline", cmd)
+		assert.LessOrEqual(t, left, deadLetterWriteTimeout, "%s is bounded", cmd)
+	}
+}
+
+func TestRedisQueueConsumer_DrainOne_EventAtSizeLimit_Routed(t *testing.T) {
+	event := FinalAuditEvent{AuditEvent: AuditEvent{ID: uuid.New(), Action: "a", ContextData: map[string]interface{}{"service": "auth-service", "blob": ""}}}
+	data, err := json.Marshal(event)
+	require.NoError(t, err)
+	event.ContextData["blob"] = strings.Repeat("x", 1<<20+1<<10-len(data))
+	data, err = json.Marshal(event)
+	require.NoError(t, err)
+	require.Len(t, data, 1<<20+1<<10)
+
+	client := pkgredis.NewMockRedisClient()
+	_, err = client.LPush(context.Background(), "test:queue", string(data))
+	require.NoError(t, err)
+	router := &mockAuditLogger{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(nil))
+
+	require.NoError(t, consumer.drainOne(context.Background()))
+	require.Len(t, router.getEvents(), 1, "an event of exactly the limit is read")
+}
+
+func TestNewRedisQueueConsumer_WarnsOnlyWhenDeadLetterTTLDisabled(t *testing.T) {
+	const warning = `level=WARN msg="redis queue consumer: DeadLetterTTL disabled — PII may persist indefinitely in Redis"`
+
+	disabled := &syncBuffer{}
+	cfg := defaultTestConfig()
+	cfg.DeadLetterTTL = -1
+	NewRedisQueueConsumer(cfg, pkgredis.NewMockRedisClient(), &mockAuditLogger{}, bufTestLogger(disabled))
+	assert.Contains(t, disabled.String(), warning, "a negative TTL warns that PII may persist")
+
+	enabled := &syncBuffer{}
+	NewRedisQueueConsumer(defaultTestConfig(), pkgredis.NewMockRedisClient(), &mockAuditLogger{}, bufTestLogger(enabled))
+	assert.NotContains(t, enabled.String(), warning, "the default 7-day TTL doesn't warn")
+}
+
+func TestRedisQueueConsumer_DeadLetterListExpiresAfterPush_PushedAgain(t *testing.T) {
+	client := newExpireRecorder()
+	client.expireFinds = 1 // the list's old TTL runs out between LPUSH and EXPIRE
+	logBuf := &syncBuffer{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, &mockAuditLogger{}, bufTestLogger(logBuf))
+	id := uuid.New().String()
+
+	consumer.deadLetter(context.Background(), "raw", id, "metadata.service is missing")
+
+	assert.Equal(t, []string{"raw"}, client.GetListData(DefaultFallbackDeadLetterKey),
+		"an event lost with the expired list is pushed again")
+	assert.Equal(t, 2, client.pushCount(DefaultFallbackDeadLetterKey), "pushed once more, not more")
+	ttl, ok := client.expireFor(DefaultFallbackDeadLetterKey)
+	require.True(t, ok, "the second EXPIRE set the new list's TTL")
+	assert.Equal(t, 7*24*time.Hour, ttl, "the new list gets its TTL")
+	assert.Equal(t, 1, strings.Count(logBuf.String(), "event moved to dead-letter list"), "logged once, after the TTL is set")
+}
+
+func TestRedisQueueConsumer_DeadLetterListKeepsExpiring_LoggedAsDropped(t *testing.T) {
+	client := newExpireRecorder()
+	client.expireFinds = 100 // never stays
+	logBuf := &syncBuffer{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, &mockAuditLogger{}, bufTestLogger(logBuf))
+	id := uuid.New().String()
+
+	consumer.deadLetter(context.Background(), "raw", id, "metadata.service is missing")
+
+	assert.Equal(t, 2, client.pushCount(DefaultFallbackDeadLetterKey), "two attempts, then it stops")
+	assert.Equal(t, 98, client.expireFinds, "one EXPIRE per attempt")
+	_, ok := client.expireFor(DefaultFallbackDeadLetterKey)
+	assert.False(t, ok, "no TTL was ever set")
+	logs := logBuf.String()
+	assert.NotContains(t, logs, "event moved to dead-letter list", "never claims a move that didn't hold")
+	assert.Regexp(t, `level=ERROR msg="redis queue consumer: invalid service, dead-letter list expired before its TTL was set, event dropped" event_id=`+id+`.* attempts=2`, logs)
+}
+
+func TestRedisQueueConsumer_CustomDeadLetterKeyAndTTL_Used(t *testing.T) {
+	client := newExpireRecorder()
+	cfg := defaultTestConfig()
+	cfg.DeadLetterKey = "custom:deadletter"
+	cfg.DeadLetterTTL = time.Hour
+	consumer := NewRedisQueueConsumer(cfg, client, &mockAuditLogger{}, bufTestLogger(nil))
+	_, raw := pushRaw(t, client.MockRedisClient, "test:queue", nil)
+
+	require.NoError(t, consumer.drainOne(context.Background()))
+
+	assert.Equal(t, []string{raw}, client.GetListData("custom:deadletter"))
+	assert.Empty(t, client.GetListData(DefaultFallbackDeadLetterKey), "the default key is not used")
+	ttl, ok := client.expireFor("custom:deadletter")
+	require.True(t, ok)
+	assert.Equal(t, time.Hour, ttl)
 }

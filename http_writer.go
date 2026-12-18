@@ -56,8 +56,10 @@ func (c *HTTPWriterConfig) Validate() error {
 		return fmt.Errorf("http writer: base URL must include a host")
 	}
 
-	if c.ServiceName == "" {
-		return fmt.Errorf("http writer: service name is required")
+	// The audit service rejects each event whose service breaks this rule, while still
+	// answering 202, so a bad name would lose every event: it is refused here instead.
+	if err := ValidateServiceName(c.ServiceName); err != nil {
+		return fmt.Errorf("http writer: %w", err)
 	}
 
 	if c.Timeout <= 0 {
