@@ -635,7 +635,7 @@ func TestNewRedisQueueWriter_InvalidServiceName_ReturnsError(t *testing.T) {
 func TestNewRedisQueueWriter_ServiceNameAt100Characters_Accepted(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	cfg := DefaultRedisQueueWriterConfig()
-	cfg.ServiceName = strings.Repeat("é", 100) // 100 runes, 200 bytes
+	cfg.ServiceName = strings.Repeat("a", 100) // the limit
 	w, err := NewRedisQueueWriter(cfg, pkgredis.NewMockRedisClient(), log)
 	require.NoError(t, err)
 	assert.NotNil(t, w)
@@ -690,7 +690,7 @@ func eventOfUnstampedSize(t *testing.T, size int) FinalAuditEvent {
 func TestRedisQueueWriter_StampedEventAtOldLimit_ConsumerRoutesIt(t *testing.T) {
 	client := pkgredis.NewMockRedisClient()
 	cfg := DefaultRedisQueueWriterConfig()
-	cfg.ServiceName = strings.Repeat("<", MaxServiceNameLength) // "\u003c" in JSON
+	cfg.ServiceName = strings.Repeat("a", MaxServiceNameLength) // the longest stamp (no allowed character is JSON-escaped)
 	w, err := NewRedisQueueWriter(cfg, client, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	require.NoError(t, err)
 

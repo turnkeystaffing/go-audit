@@ -807,14 +807,14 @@ func TestRedisQueueConsumer_InvalidService_MovedToDeadLetter(t *testing.T) {
 		{map[string]interface{}{"service": nil}, notString}, // JSON null
 		{map[string]interface{}{"service": ""}, rule(ErrServiceNameRequired)},
 		{map[string]interface{}{"service": " \t "}, rule(ErrServiceNameRequired)},
-		{map[string]interface{}{"service": strings.Repeat("é", 101)}, rule(ErrServiceNameTooLong)},
-		{map[string]interface{}{"service": "email\nservice"}, rule(ErrServiceNameControlChars)},      // a control character (AC-18)
-		{map[string]interface{}{"service": "email\u200bservice"}, rule(ErrServiceNameControlChars)},  // a format character (AC-18)
-		{map[string]interface{}{"service": "audit-service"}, rule(ErrServiceNameReserved)},           // the reserved name (AC-18)
-		{map[string]interface{}{"service": "\ufeffemail-service"}, rule(ErrServiceNameControlChars)}, // a BOM (Cf, AC-18)
-		{map[string]interface{}{"service": "Audit-Service"}, rule(ErrServiceNameReserved)},
-		{map[string]interface{}{"service": " audit-service"}, rule(ErrServiceNameReserved)}, // leading space (AC-15, AC-18)          // another case (AC-15, AC-18)
-		{map[string]interface{}{"service": "audit-service "}, rule(ErrServiceNameReserved)}, // with a space (AC-15, AC-18)
+		{map[string]interface{}{"service": strings.Repeat("a", 101)}, rule(ErrServiceNameTooLong)},
+		{map[string]interface{}{"service": "Email-Service"}, rule(ErrServiceNameInvalidChars)},       // upper case (AC-18)
+		{map[string]interface{}{"service": " email-service "}, rule(ErrServiceNameInvalidChars)},     // spaces (AC-18)
+		{map[string]interface{}{"service": "email\nservice"}, rule(ErrServiceNameInvalidChars)},      // a control character (AC-18)
+		{map[string]interface{}{"service": "email\u200bservice"}, rule(ErrServiceNameInvalidChars)},  // a format character (AC-18)
+		{map[string]interface{}{"service": "\ufeffemail-service"}, rule(ErrServiceNameInvalidChars)}, // a BOM (AC-18)
+		{map[string]interface{}{"service": "Audit-Service"}, rule(ErrServiceNameInvalidChars)},       // another spelling of the reserved name (AC-15)
+		{map[string]interface{}{"service": "audit-service"}, rule(ErrServiceNameReserved)},           // the reserved name (AC-15, AC-18)
 	}
 	var badIDs []uuid.UUID
 	var badPayloads []string
@@ -825,8 +825,8 @@ func TestRedisQueueConsumer_InvalidService_MovedToDeadLetter(t *testing.T) {
 	}
 	good := map[uuid.UUID]string{}
 	for _, service := range []string{
-		strings.Repeat("é", 100), // the limit counts characters
-		" email-service ",        // valid, delivered as is, never trimmed
+		strings.Repeat("a", 100), // the limit
+		"my.service_1",
 	} {
 		id, _ := pushRaw(t, client.MockRedisClient, "test:queue", map[string]interface{}{"service": service})
 		good[id] = service

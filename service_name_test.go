@@ -17,18 +17,22 @@ var rejectedServiceNames = []struct {
 }{
 	{"empty", "", ErrServiceNameRequired},
 	{"whitespace only", " \t ", ErrServiceNameRequired},
-	{"over 100 characters", strings.Repeat("é", 101), ErrServiceNameTooLong},
-	{"newline", "email\nservice", ErrServiceNameControlChars},
-	{"NUL", "email\x00service", ErrServiceNameControlChars},
-	{"DEL", "email\x7fservice", ErrServiceNameControlChars},
-	{"C1 control", "email\u0085service", ErrServiceNameControlChars},
-	{"zero-width space", "email\u200bservice", ErrServiceNameControlChars}, // a format character (Cf)
-	{"byte order mark", "\ufeffemail-service", ErrServiceNameControlChars}, // a format character (Cf)
+	{"over 100 characters", strings.Repeat("a", 101), ErrServiceNameTooLong},
+	{"upper case", "Email-Service", ErrServiceNameInvalidChars},
+	{"space inside", "email service", ErrServiceNameInvalidChars},
+	{"padded", " email-service ", ErrServiceNameInvalidChars},
+	{"starts with a dash", "-email", ErrServiceNameInvalidChars},
+	{"ends with a dot", "email.", ErrServiceNameInvalidChars},
+	{"non-ASCII letter", "émail-service", ErrServiceNameInvalidChars},
+	{"newline", "email\nservice", ErrServiceNameInvalidChars},
+	{"NUL", "email\x00service", ErrServiceNameInvalidChars},
+	{"DEL", "email\x7fservice", ErrServiceNameInvalidChars},
+	{"C1 control", "email\u0085service", ErrServiceNameInvalidChars},
+	{"zero-width space", "email\u200bservice", ErrServiceNameInvalidChars},
+	{"byte order mark", "\ufeffemail-service", ErrServiceNameInvalidChars},
+	{"reserved, other case", "Audit-Service", ErrServiceNameInvalidChars},
+	{"reserved, trailing space", "audit-service ", ErrServiceNameInvalidChars},
 	{"reserved", "audit-service", ErrServiceNameReserved},
-	{"reserved, other case", "Audit-Service", ErrServiceNameReserved},
-	{"reserved, upper case", "AUDIT-SERVICE", ErrServiceNameReserved},
-	{"reserved, trailing space", "audit-service ", ErrServiceNameReserved},
-	{"reserved, leading space", " audit-service", ErrServiceNameReserved},
 }
 
 func TestValidateServiceName_Rejects(t *testing.T) {
@@ -42,10 +46,11 @@ func TestValidateServiceName_Rejects(t *testing.T) {
 func TestValidateServiceName_Accepts(t *testing.T) {
 	for _, service := range []string{
 		"email-service",
-		strings.Repeat("é", 100), // the limit counts characters, not bytes
-		" email-service ",        // checked as is, never trimmed
-		"audit-service-2",        // only the reserved name itself, in any case, with or without spaces
-		"my-audit-service",
+		"a",                      // one character
+		strings.Repeat("a", 100), // the limit
+		"my.service_1",
+		"9svc",
+		"audit-service-2", // only the reserved name itself
 	} {
 		assert.NoError(t, ValidateServiceName(service), "%q", service)
 	}

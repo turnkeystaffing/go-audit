@@ -21,9 +21,9 @@ const DefaultFallbackDeadLetterKey = "audit:fallback:deadletter"
 
 // maxQueuedEventSize is the largest queued event the consumer reads: FileReplayer's line
 // limit (maxReplayLineSize, 1 MiB), which was the consumer's limit before producers stamped
-// metadata.service, plus 1 KiB for that stamp (at most MaxServiceNameLength characters
-// JSON-escaped to 6 bytes each, plus the key: 613 bytes). An event the consumer accepted
-// unstamped is still accepted stamped.
+// metadata.service, plus 1 KiB for that stamp (at most MaxServiceNameLength characters,
+// none of which JSON escapes, plus the key: about 115 bytes). An event the consumer
+// accepted unstamped is still accepted stamped.
 const maxQueuedEventSize = maxReplayLineSize + 1<<10
 
 // deadLetterWriteTimeout bounds each dead-letter command (push, then TTL), which run even
@@ -253,10 +253,10 @@ func (c *RedisQueueConsumer) drainOne(ctx context.Context) error {
 
 	// The audit service stores the service in a NOT NULL varchar(100) column: an event
 	// without a valid one would fail its whole write batch, so it is set aside instead.
-	// The same rule (ValidateServiceName) also sets aside control and format characters and
-	// the reserved audit-service name (any case, spaces around it), which the audit service
-	// would refuse: kept for review, not dropped. A reserved-name event must not be
-	// replayed: it would be refused again.
+	// The same rule (ValidateServiceName) also sets aside names with other characters and
+	// the reserved audit-service name, which the audit service would refuse: kept for
+	// review, not dropped. A reserved-name event must not be replayed: it would be
+	// refused again.
 	if reason := invalidServiceReason(event.ContextData); reason != "" {
 		c.deadLetter(ctx, result[1], event.AuditEvent.ID.String(), reason)
 		return nil

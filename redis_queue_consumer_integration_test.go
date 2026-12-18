@@ -309,11 +309,12 @@ func TestRedisQueueConsumer_Integration_InvalidServiceDeadLettered(t *testing.T)
 	formatChar := queueRaw(map[string]interface{}{"service": "email\u200bservice"}) // AC-18
 	reservedCase := queueRaw(map[string]interface{}{"service": "AUDIT-SERVICE"})    // AC-15, AC-18
 	reservedPadded := queueRaw(map[string]interface{}{"service": "audit-service "}) // AC-15, AC-18
+	upperCase := queueRaw(map[string]interface{}{"service": "Email-Service"})       // AC-18
 
 	require.NoError(t, consumer.Start(ctx))
 	require.Eventually(t, func() bool {
 		n, lenErr := client.LLen(ctx, DefaultFallbackDeadLetterKey)
-		return lenErr == nil && n == 7 && len(router.getEvents()) == 1
+		return lenErr == nil && n == 8 && len(router.getEvents()) == 1
 	}, 5*time.Second, 50*time.Millisecond)
 	require.NoError(t, consumer.Shutdown(ctx))
 
@@ -324,7 +325,7 @@ func TestRedisQueueConsumer_Integration_InvalidServiceDeadLettered(t *testing.T)
 
 	deadLettered, err := rawClient.LRange(ctx, prefix+DefaultFallbackDeadLetterKey, 0, -1).Result()
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{noService, tooLong, reserved, controlChar, formatChar, reservedCase, reservedPadded}, deadLettered)
+	assert.ElementsMatch(t, []string{noService, tooLong, reserved, controlChar, formatChar, reservedCase, reservedPadded, upperCase}, deadLettered)
 
 	ttl, err := rawClient.TTL(ctx, prefix+DefaultFallbackDeadLetterKey).Result()
 	require.NoError(t, err)
