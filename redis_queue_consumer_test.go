@@ -783,8 +783,12 @@ func TestRedisQueueConsumer_InvalidService_MovedToDeadLetter(t *testing.T) {
 		{"service": ""},
 		{"service": " \t "},
 		{"service": strings.Repeat("é", 101)},
-		{"service": "email\nservice"}, // a control character (AC-18)
-		{"service": "audit-service"},  // the reserved name (AC-18)
+		{"service": "email\nservice"},     // a control character (AC-18)
+		{"service": "email\u200bservice"}, // a format character (AC-18)
+		{"service": "audit-service"},      // the reserved name (AC-18)
+		{"service": "Audit-Service"},      // the reserved name in another case (AC-15, AC-18)
+		{"service": "audit-service "},     // the reserved name with a space (AC-15, AC-18)
+		{"service": nil},                  // JSON null
 	}
 	var badIDs []uuid.UUID
 	var badPayloads []string

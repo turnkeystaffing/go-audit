@@ -22,7 +22,13 @@ var rejectedServiceNames = []struct {
 	{"NUL", "email\x00service", ErrServiceNameControlChars},
 	{"DEL", "email\x7fservice", ErrServiceNameControlChars},
 	{"C1 control", "email\u0085service", ErrServiceNameControlChars},
+	{"zero-width space", "email\u200bservice", ErrServiceNameControlChars}, // a format character (Cf)
+	{"byte order mark", "\ufeffemail-service", ErrServiceNameControlChars}, // a format character (Cf)
 	{"reserved", "audit-service", ErrServiceNameReserved},
+	{"reserved, other case", "Audit-Service", ErrServiceNameReserved},
+	{"reserved, upper case", "AUDIT-SERVICE", ErrServiceNameReserved},
+	{"reserved, trailing space", "audit-service ", ErrServiceNameReserved},
+	{"reserved, leading space", " audit-service", ErrServiceNameReserved},
 }
 
 func TestValidateServiceName_Rejects(t *testing.T) {
@@ -38,8 +44,8 @@ func TestValidateServiceName_Accepts(t *testing.T) {
 		"email-service",
 		strings.Repeat("é", 100), // the limit counts characters, not bytes
 		" email-service ",        // checked as is, never trimmed
-		"Audit-Service",          // the reserved name is matched exactly, as the audit service does
-		"audit-service-2",
+		"audit-service-2",        // only the reserved name itself, in any case, with or without spaces
+		"my-audit-service",
 	} {
 		assert.NoError(t, ValidateServiceName(service), "%q", service)
 	}

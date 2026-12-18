@@ -253,8 +253,9 @@ func (c *RedisQueueConsumer) drainOne(ctx context.Context) error {
 
 	// The audit service stores the service in a NOT NULL varchar(100) column: an event
 	// without a valid one would fail its whole write batch, so it is set aside instead.
-	// The same rule (ValidateServiceName) also sets aside control characters and the
-	// reserved audit-service name, which the audit service would refuse: kept for review,
+	// The same rule (ValidateServiceName) also sets aside control and format characters and
+	// the reserved audit-service name (any case, spaces around it), which the audit service
+	// would refuse: kept for review,
 	// not dropped. A reserved-name event must not be replayed: it would be refused again.
 	if reason := invalidServiceReason(event.ContextData); reason != "" {
 		c.deadLetter(ctx, result[1], event.AuditEvent.ID.String(), reason)
