@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -776,47 +777,62 @@ func TestRedisQueueConsumer_InvalidService_MovedToDeadLetter(t *testing.T) {
 	logBuf := &syncBuffer{}
 	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(logBuf))
 
-	bad := []map[string]interface{}{
-		nil, // no metadata at all
-		{"other": "x"},
-		{"service": 42.0},
-		{"service": ""},
-		{"service": " \t "},
-		{"service": strings.Repeat("é", 101)},
-		{"service": "email\nservice"},     // a control character (AC-18)
-		{"service": "email\u200bservice"}, // a format character (AC-18)
-		{"service": "audit-service"},      // the reserved name (AC-18)
-		{"service": "Audit-Service"},      // the reserved name in another case (AC-15, AC-18)
-		{"service": "audit-service "},     // the reserved name with a space (AC-15, AC-18)
-		{"service": nil},                  // JSON null
+	const missing, notString = "metadata.service is missing", "metadata.service is not a string"
+	rule := func(err error) string { return "metadata.service: " + err.Error() }
+	bad := []struct {
+		metadata map[string]interface{}
+		reason   string
+	}{
+		{nil, missing}, // no metadata at all
+		{map[string]interface{}{"other": "x"}, missing},
+		{map[string]interface{}{"service": 42.0}, notString},
+		{map[string]interface{}{"service": nil}, notString}, // JSON null
+		{map[string]interface{}{"service": ""}, rule(ErrServiceNameRequired)},
+		{map[string]interface{}{"service": " \t "}, rule(ErrServiceNameRequired)},
+		{map[string]interface{}{"service": strings.Repeat("é", 101)}, rule(ErrServiceNameTooLong)},
+		{map[string]interface{}{"service": "email\nservice"}, rule(ErrServiceNameControlChars)},     // a control character (AC-18)
+		{map[string]interface{}{"service": "email\u200bservice"}, rule(ErrServiceNameControlChars)}, // a format character (AC-18)
+		{map[string]interface{}{"service": "audit-service"}, rule(ErrServiceNameReserved)},          // the reserved name (AC-18)
+		{map[string]interface{}{"service": "Audit-Service"}, rule(ErrServiceNameReserved)},          // another case (AC-15, AC-18)
+		{map[string]interface{}{"service": "audit-service "}, rule(ErrServiceNameReserved)},         // with a space (AC-15, AC-18)
 	}
 	var badIDs []uuid.UUID
 	var badPayloads []string
-	for _, md := range bad {
-		id, raw := pushRaw(t, client.MockRedisClient, "test:queue", md)
+	for _, tc := range bad {
+		id, raw := pushRaw(t, client.MockRedisClient, "test:queue", tc.metadata)
 		badIDs = append(badIDs, id)
 		badPayloads = append(badPayloads, raw)
 	}
-	atLimit := strings.Repeat("é", 100)
-	goodID, _ := pushRaw(t, client.MockRedisClient, "test:queue", map[string]interface{}{"service": atLimit})
+	good := map[uuid.UUID]string{}
+	for _, service := range []string{
+		strings.Repeat("é", 100), // the limit counts characters
+		" email-service ",        // valid, delivered as is, never trimmed
+	} {
+		id, _ := pushRaw(t, client.MockRedisClient, "test:queue", map[string]interface{}{"service": service})
+		good[id] = service
+	}
 
 	ctx := context.Background()
 	require.NoError(t, consumer.Start(ctx))
 	require.Eventually(t, func() bool {
-		return len(router.getEvents()) == 1 && len(client.GetListData(DefaultFallbackDeadLetterKey)) == len(bad)
+		return len(router.getEvents()) == len(good) && len(client.GetListData(DefaultFallbackDeadLetterKey)) == len(bad)
 	}, 2*time.Second, 10*time.Millisecond)
 	require.NoError(t, consumer.Shutdown(ctx))
 
 	routed := router.getEvents()
-	require.Len(t, routed, 1, "the valid event is still delivered")
-	assert.Equal(t, goodID, routed[0].ID)
-	assert.Equal(t, atLimit, routed[0].ContextData["service"], "100 characters is accepted, unchanged")
+	require.Len(t, routed, len(good), "the valid events are still delivered")
+	for _, ev := range routed {
+		assert.Equal(t, good[ev.ID], ev.ContextData["service"], "delivered unchanged")
+	}
 
 	assert.ElementsMatch(t, badPayloads, client.GetListData(DefaultFallbackDeadLetterKey),
 		"each invalid event is moved as it was queued")
 	logs := logBuf.String()
-	for _, id := range badIDs {
-		assert.Regexp(t, `level=ERROR msg="redis queue consumer: invalid service, event moved to dead-letter list" event_id=`+id.String(), logs)
+	for i, id := range badIDs {
+		// slog's text handler quotes a value with spaces as strconv.Quote does.
+		want := `level=ERROR msg="redis queue consumer: invalid service, event moved to dead-letter list" event_id=` +
+			id.String() + " reason=" + strconv.Quote(bad[i].reason)
+		assert.Contains(t, logs, want, "event %d logs its id and why", i)
 	}
 
 	ttl, ok := client.expireFor(DefaultFallbackDeadLetterKey)
@@ -998,4 +1014,21 @@ func TestRedisQueueConsumer_DeadLetterListKeepsExpiring_LoggedAsDropped(t *testi
 	logs := logBuf.String()
 	assert.NotContains(t, logs, "event moved to dead-letter list", "never claims a move that didn't hold")
 	assert.Regexp(t, `level=ERROR msg="redis queue consumer: invalid service, dead-letter list expired before its TTL was set, event dropped" event_id=`+id, logs)
+}
+
+func TestRedisQueueConsumer_CustomDeadLetterKeyAndTTL_Used(t *testing.T) {
+	client := newExpireRecorder()
+	cfg := defaultTestConfig()
+	cfg.DeadLetterKey = "custom:deadletter"
+	cfg.DeadLetterTTL = time.Hour
+	consumer := NewRedisQueueConsumer(cfg, client, &mockAuditLogger{}, bufTestLogger(nil))
+	_, raw := pushRaw(t, client.MockRedisClient, "test:queue", nil)
+
+	require.NoError(t, consumer.drainOne(context.Background()))
+
+	assert.Equal(t, []string{raw}, client.GetListData("custom:deadletter"))
+	assert.Empty(t, client.GetListData(DefaultFallbackDeadLetterKey), "the default key is not used")
+	ttl, ok := client.expireFor("custom:deadletter")
+	require.True(t, ok)
+	assert.Equal(t, time.Hour, ttl)
 }
