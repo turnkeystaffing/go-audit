@@ -937,3 +937,17 @@ func TestRedisQueueConsumer_DrainOne_EventAtSizeLimit_Routed(t *testing.T) {
 	require.NoError(t, consumer.drainOne(context.Background()))
 	require.Len(t, router.getEvents(), 1, "an event of exactly the limit is read")
 }
+
+func TestNewRedisQueueConsumer_WarnsOnlyWhenDeadLetterTTLDisabled(t *testing.T) {
+	const warning = `level=WARN msg="redis queue consumer: DeadLetterTTL disabled — PII may persist indefinitely in Redis"`
+
+	disabled := &syncBuffer{}
+	cfg := defaultTestConfig()
+	cfg.DeadLetterTTL = -1
+	NewRedisQueueConsumer(cfg, pkgredis.NewMockRedisClient(), &mockAuditLogger{}, bufTestLogger(disabled))
+	assert.Contains(t, disabled.String(), warning, "a negative TTL warns that PII may persist")
+
+	enabled := &syncBuffer{}
+	NewRedisQueueConsumer(defaultTestConfig(), pkgredis.NewMockRedisClient(), &mockAuditLogger{}, bufTestLogger(enabled))
+	assert.NotContains(t, enabled.String(), warning, "the default 7-day TTL doesn't warn")
+}
