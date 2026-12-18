@@ -284,6 +284,11 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 	return nil
 }
 
+// maxReplayLineSize is the longest JSONL line FileReplayer reads (1 MiB, newline included:
+// bufio.Scanner needs room for it); it bounds replay memory. RedisQueueConsumer's limit is this plus 1 KiB for the service stamp
+// (maxQueuedEventSize, redis_queue_consumer.go).
+const maxReplayLineSize = 1 << 20
+
 // replayFile reads a single JSONL file, deserializes events, and sends them via HTTPWriter.
 func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 	f, err := os.Open(filePath)
@@ -293,7 +298,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024) // 1 MiB max line, bounds replay memory (the Redis consumer allows 1 KiB more for the service stamp)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxReplayLineSize)
 	var batch []FinalAuditEvent
 	lineNum := 0
 	totalEvents := 0

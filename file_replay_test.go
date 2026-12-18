@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -979,6 +981,22 @@ func TestFileReplayer_ReplayFile_LargeEvent(t *testing.T) {
 
 	received := srv.getReceivedEvents()
 	assert.Equal(t, 1, len(received), "large event should be received")
+}
+
+func TestFileReplayer_ReplayFile_LineOfOneMiB_Fails(t *testing.T) {
+	srv := newTestAuditServer(t)
+	hw := newTestHTTPWriter(t, srv.server.URL)
+	dir := t.TempDir()
+	fr := newTestFileReplayer(t, dir, hw)
+
+	// 1 MiB of content plus the newline is one byte over the 1 MiB line limit (bufio.Scanner
+	// counts the newline). The size is written out, so raising the limit fails here.
+	filePath := filepath.Join(dir, "audit-too-long.jsonl")
+	require.NoError(t, os.WriteFile(filePath, []byte(strings.Repeat("x", 1<<20)+"\n"), 0o600))
+
+	err := fr.replayFile(context.Background(), filePath)
+	require.ErrorIs(t, err, bufio.ErrTooLong)
+	assert.Empty(t, srv.getReceivedEvents())
 }
 
 // --- QA Review: Poison pill continues processing subsequent files ---

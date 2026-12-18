@@ -19,12 +19,12 @@ import (
 // moves queued events it cannot deliver because their metadata.service is invalid.
 const DefaultFallbackDeadLetterKey = "audit:fallback:deadletter"
 
-// maxQueuedEventSize is the largest queued event the consumer reads: 1 MiB, the limit
-// before producers stamped metadata.service (and FileReplayer's line limit, file_replay.go),
-// plus 1 KiB for that stamp (at most MaxServiceNameLength characters JSON-escaped to
-// 6 bytes each, plus the key: 613 bytes). An event the consumer accepted unstamped is
-// still accepted stamped.
-const maxQueuedEventSize = 1<<20 + 1<<10
+// maxQueuedEventSize is the largest queued event the consumer reads: FileReplayer's line
+// limit (maxReplayLineSize, 1 MiB), which was the consumer's limit before producers stamped
+// metadata.service, plus 1 KiB for that stamp (at most MaxServiceNameLength characters
+// JSON-escaped to 6 bytes each, plus the key: 613 bytes). An event the consumer accepted
+// unstamped is still accepted stamped.
+const maxQueuedEventSize = maxReplayLineSize + 1<<10
 
 // deadLetterWriteTimeout bounds each dead-letter command (push, then TTL), which run even
 // after the consumer's context is canceled (the event is already off the queue). A
