@@ -38,8 +38,13 @@ type RedisQueueConsumerConfig struct {
 	// DeadLetterKey is the Redis list that receives events without a valid metadata.service
 	// (default: "audit:fallback:deadletter"; empty = default).
 	DeadLetterKey string
-	// DeadLetterTTL is set on the dead-letter list after each push, to bound PII retention
-	// (default: 7 days; 0 = default; negative = no expiry, not recommended).
+	// DeadLetterTTL is set on the whole dead-letter list after each push (default: 7 days;
+	// 0 = default; negative = no expiry, not recommended). It limits how long dead-lettered
+	// events (which may hold PII) stay only while no new event arrives: every push resets
+	// it, and the list has no size cap, so a steady trickle keeps old entries. Limits:
+	// push and TTL are separate commands, so when the TTL command fails a new list has no
+	// expiry until the next successful push; a negative value sets no expiry but doesn't
+	// clear one already on the list, which still expires at its old deadline.
 	DeadLetterTTL time.Duration
 }
 
