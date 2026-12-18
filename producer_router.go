@@ -77,8 +77,7 @@ func NewProducerRouter(cfg ProducerRouterConfig, log *slog.Logger) (*ProducerRou
 	// The Redis writer stamps the same service name the HTTPWriter sends, so an event
 	// is stored under one service whichever path delivers it. Only the match with
 	// HTTP.ServiceName is checked without Redis, so a mismatch shows before Redis is turned
-	// on; the name itself (blank, over 100 characters) is checked by NewRedisQueueWriter,
-	// that is only when Redis is configured.
+	// on; the name itself (ValidateServiceName) was already checked by NewHTTPWriter above.
 	switch cfg.RedisQueue.ServiceName {
 	case "":
 		cfg.RedisQueue.ServiceName = cfg.HTTP.ServiceName

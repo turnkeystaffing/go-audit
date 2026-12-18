@@ -4,6 +4,7 @@ package audit
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -198,4 +199,22 @@ func TestNewProducerRouter_NilRedisClient_StillChecksRedisServiceName(t *testing
 	_, err := NewProducerRouter(cfg, log)
 	require.EqualError(t, err, "producer router: RedisQueue.ServiceName differs from HTTP.ServiceName",
 		"a wrong name is reported before Redis is ever turned on")
+}
+
+func TestNewProducerRouter_RejectsServiceNamesTheAuditServiceRejects(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	for _, tc := range rejectedServiceNames {
+		for _, withRedis := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/redis=%v", tc.name, withRedis), func(t *testing.T) {
+				cfg := testProducerRouterConfig(t)
+				cfg.HTTP.ServiceName = tc.service
+				if !withRedis {
+					cfg.RedisClient = nil
+				}
+				pr, err := NewProducerRouter(cfg, log)
+				require.ErrorIs(t, err, tc.err, "refused at startup, also without Redis (file replay sends through the HTTP writer)")
+				assert.Nil(t, pr)
+			})
+		}
+	}
 }

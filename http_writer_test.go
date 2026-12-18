@@ -970,3 +970,14 @@ func TestHTTPWriter_WriteBatch_WireFormat_IPAddressAndUserAgentOmittedWhenEmpty(
 	assert.NotContains(t, raw.Events[0], "ip_address")
 	assert.NotContains(t, raw.Events[0], "user_agent")
 }
+
+func TestHTTPWriterConfig_Validate_RejectsServiceNamesTheAuditServiceRejects(t *testing.T) {
+	for _, tc := range rejectedServiceNames {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := HTTPWriterConfig{BaseURL: "http://localhost:8080", ServiceName: tc.service}
+			err := cfg.Validate()
+			require.ErrorIs(t, err, tc.err)
+			assert.Equal(t, "http writer: "+tc.err.Error(), err.Error())
+		})
+	}
+}

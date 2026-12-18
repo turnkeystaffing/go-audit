@@ -717,3 +717,17 @@ func TestRedisQueueWriter_WriteBatch_LargeEvent_QueuedAsIs(t *testing.T) {
 		"size is the consumer's check, as before this change: the writer neither refuses nor drops")
 	assert.Len(t, mock.GetListData(DefaultFallbackQueueKey), 2)
 }
+
+func TestNewRedisQueueWriter_RejectsServiceNamesTheAuditServiceRejects(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	for _, tc := range rejectedServiceNames {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultRedisQueueWriterConfig()
+			cfg.ServiceName = tc.service
+			w, err := NewRedisQueueWriter(cfg, pkgredis.NewMockRedisClient(), log)
+			require.ErrorIs(t, err, tc.err)
+			assert.Equal(t, "redis queue writer: "+tc.err.Error(), err.Error())
+			assert.Nil(t, w)
+		})
+	}
+}

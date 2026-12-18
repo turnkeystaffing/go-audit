@@ -3,14 +3,11 @@ package audit
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
-	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	pkgredis "github.com/turnkeystaffing/go-redis"
 )
@@ -22,28 +19,6 @@ const DefaultFallbackQueueKey = "audit:fallback:queue"
 // defaultPIIRetentionTTL bounds how long Redis keeps events (PII) in the fallback
 // queue and the dead-letter list.
 const defaultPIIRetentionTTL = 7 * 24 * time.Hour
-
-// MaxServiceNameLength is the longest service name, in characters (runes), that the
-// audit service stores (its service column is varchar(100)).
-const MaxServiceNameLength = 100
-
-var (
-	errServiceNameRequired = errors.New("service name is required")
-	errServiceNameTooLong  = fmt.Errorf("service name must be at most %d characters", MaxServiceNameLength)
-)
-
-// validateServiceName reports whether name can be stored as an event's service:
-// not empty or whitespace-only, and at most MaxServiceNameLength runes. The value
-// is checked as is, never trimmed.
-func validateServiceName(name string) error {
-	if strings.TrimSpace(name) == "" {
-		return errServiceNameRequired
-	}
-	if utf8.RuneCountInString(name) > MaxServiceNameLength {
-		return errServiceNameTooLong
-	}
-	return nil
-}
 
 // RedisQueueWriterConfig configures the RedisQueueWriter.
 // Redis connection is injected via RedisClient, not configured here (per P3).
@@ -110,7 +85,7 @@ func NewRedisQueueWriter(cfg RedisQueueWriterConfig, redisClient pkgredis.RedisC
 	}
 	cfg.Validate()
 
-	if err := validateServiceName(cfg.ServiceName); err != nil {
+	if err := ValidateServiceName(cfg.ServiceName); err != nil {
 		return nil, fmt.Errorf("redis queue writer: %w", err)
 	}
 
