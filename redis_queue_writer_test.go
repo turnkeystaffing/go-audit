@@ -686,7 +686,7 @@ func eventOfUnstampedSize(t *testing.T, size int) FinalAuditEvent {
 }
 
 // An event the consumer accepted before the stamp existed (up to 1 MiB) must still be
-// accepted with the largest stamp: 100 characters that JSON escapes to 6 bytes each.
+// accepted with the largest stamp: 100 characters, none of them JSON-escaped.
 func TestRedisQueueWriter_StampedEventAtOldLimit_ConsumerRoutesIt(t *testing.T) {
 	client := pkgredis.NewMockRedisClient()
 	cfg := DefaultRedisQueueWriterConfig()

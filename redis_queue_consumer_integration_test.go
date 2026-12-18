@@ -271,9 +271,10 @@ func TestRedisQueueConsumer_Integration_ProducerConsumerRoundTrip(t *testing.T) 
 	assert.False(t, hasEnrichedAt, "router receives AuditEvent, not FinalAuditEvent")
 }
 
-// TestRedisQueueConsumer_Integration_InvalidServiceDeadLettered verifies AIN-347 AC-9 on a real
-// Redis: a queued event without metadata.service and one with a 101-character service are moved
-// to audit:fallback:deadletter (with a TTL), and the valid event between them is still delivered.
+// TestRedisQueueConsumer_Integration_InvalidServiceDeadLettered verifies AIN-347 AC-9, AC-15 and
+// AC-18 on a real Redis: eight queued events (no metadata.service, a 101-character service, the
+// reserved name and other spellings of it, a control or format character, upper case) are moved
+// to audit:fallback:deadletter (with a TTL), and the valid event among them is still delivered.
 func TestRedisQueueConsumer_Integration_InvalidServiceDeadLettered(t *testing.T) {
 	rawClient := redis.NewClient(&redis.Options{Addr: sharedRedisAddr})
 	require.NoError(t, rawClient.Ping(context.Background()).Err(), "Redis container should be reachable")

@@ -16,8 +16,9 @@ import (
 // RedisQueueWriter (producer) and RedisQueueConsumer (consumer).
 const DefaultFallbackQueueKey = "audit:fallback:queue"
 
-// defaultPIIRetentionTTL bounds how long Redis keeps events (PII) in the fallback
-// queue and the dead-letter list.
+// defaultPIIRetentionTTL is the default expiry of the fallback queue and the dead-letter
+// list, counted from the last push: each push resets it, so it does not bound how long
+// Redis keeps an event (PII) while pushes keep coming.
 const defaultPIIRetentionTTL = 7 * 24 * time.Hour
 
 // RedisQueueWriterConfig configures the RedisQueueWriter.

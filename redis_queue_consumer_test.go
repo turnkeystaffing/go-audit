@@ -697,10 +697,11 @@ type expireRecorder struct {
 	// is deleted (its old TTL ran out right after the push) and EXPIRE returns false.
 	expireFinds int
 	pushes      map[string]int // successful LPUSH calls per key
+	expireSets  map[string]int // EXPIRE calls per key that set a TTL
 }
 
 func newExpireRecorder() *expireRecorder {
-	return &expireRecorder{MockRedisClient: pkgredis.NewMockRedisClient(), expires: map[string]time.Duration{}, deadlines: map[string]time.Duration{}, pushes: map[string]int{}}
+	return &expireRecorder{MockRedisClient: pkgredis.NewMockRedisClient(), expires: map[string]time.Duration{}, deadlines: map[string]time.Duration{}, pushes: map[string]int{}, expireSets: map[string]int{}}
 }
 
 func (r *expireRecorder) Expire(ctx context.Context, key string, ttl time.Duration) (bool, error) {
@@ -723,6 +724,7 @@ func (r *expireRecorder) Expire(ctx context.Context, key string, ttl time.Durati
 	if ok {
 		r.mu.Lock()
 		r.expires[key] = ttl // only a TTL that was actually set
+		r.expireSets[key]++
 		r.mu.Unlock()
 	}
 	return ok, err
@@ -748,6 +750,12 @@ func (r *expireRecorder) LPush(ctx context.Context, key string, values ...interf
 		r.mu.Unlock()
 	}
 	return n, err
+}
+
+func (r *expireRecorder) expireSetCount(key string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.expireSets[key]
 }
 
 func (r *expireRecorder) pushCount(key string) int {
@@ -797,24 +805,19 @@ func TestRedisQueueConsumer_InvalidService_MovedToDeadLetter(t *testing.T) {
 
 	const missing, notString = "metadata.service is missing", "metadata.service is not a string"
 	rule := func(err error) string { return "metadata.service: " + err.Error() }
-	bad := []struct {
+	type badEvent struct {
 		metadata map[string]interface{}
 		reason   string
-	}{
+	}
+	bad := []badEvent{
 		{nil, missing}, // no metadata at all
 		{map[string]interface{}{"other": "x"}, missing},
 		{map[string]interface{}{"service": 42.0}, notString},
 		{map[string]interface{}{"service": nil}, notString}, // JSON null
-		{map[string]interface{}{"service": ""}, rule(ErrServiceNameRequired)},
-		{map[string]interface{}{"service": " \t "}, rule(ErrServiceNameRequired)},
-		{map[string]interface{}{"service": strings.Repeat("a", 101)}, rule(ErrServiceNameTooLong)},
-		{map[string]interface{}{"service": "Email-Service"}, rule(ErrServiceNameInvalidChars)},       // upper case (AC-18)
-		{map[string]interface{}{"service": " email-service "}, rule(ErrServiceNameInvalidChars)},     // spaces (AC-18)
-		{map[string]interface{}{"service": "email\nservice"}, rule(ErrServiceNameInvalidChars)},      // a control character (AC-18)
-		{map[string]interface{}{"service": "email\u200bservice"}, rule(ErrServiceNameInvalidChars)},  // a format character (AC-18)
-		{map[string]interface{}{"service": "\ufeffemail-service"}, rule(ErrServiceNameInvalidChars)}, // a BOM (AC-18)
-		{map[string]interface{}{"service": "Audit-Service"}, rule(ErrServiceNameInvalidChars)},       // another spelling of the reserved name (AC-15)
-		{map[string]interface{}{"service": "audit-service"}, rule(ErrServiceNameReserved)},           // the reserved name (AC-15, AC-18)
+	}
+	// Every name the producers refuse is dead-lettered too, with the same rule (AC-15, AC-18).
+	for _, tc := range rejectedServiceNames {
+		bad = append(bad, badEvent{map[string]interface{}{"service": tc.service}, rule(tc.err)})
 	}
 	var badIDs []uuid.UUID
 	var badPayloads []string
@@ -858,6 +861,8 @@ func TestRedisQueueConsumer_InvalidService_MovedToDeadLetter(t *testing.T) {
 	ttl, ok := client.expireFor(DefaultFallbackDeadLetterKey)
 	require.True(t, ok, "the dead-letter list gets a TTL")
 	assert.Equal(t, 7*24*time.Hour, ttl)
+	assert.Equal(t, len(bad), client.pushCount(DefaultFallbackDeadLetterKey), "one push per invalid event")
+	assert.Equal(t, len(bad), client.expireSetCount(DefaultFallbackDeadLetterKey), "each push resets the TTL")
 }
 
 func TestRedisQueueConsumer_DeadLetterTTLDisabled_NoExpire(t *testing.T) {
