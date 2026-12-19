@@ -8,39 +8,27 @@ import (
 	"log/slog"
 	"os"
 	"testing"
+	"time"
 
-	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	pkgredis "github.com/turnkeystaffing/go-redis"
 )
 
-// setupRedisWriter creates a RedisQueueWriter backed by a real Redis testcontainer.
-// Uses a unique prefix per test to avoid key collisions.
-func setupRedisWriter(t *testing.T) (*RedisQueueWriter, pkgredis.RedisClient) {
+// setupRedisWriter creates a RedisQueueWriter backed by a real Redis testcontainer, on a
+// PrefixedClient like a service's, writing to a literal queue key unique to the test.
+func setupRedisWriter(t *testing.T) (*RedisQueueWriter, sharedKeyRedis) {
 	t.Helper()
-
-	rawClient := redis.NewClient(&redis.Options{
-		Addr: sharedRedisAddr,
-	})
-	require.NoError(t, rawClient.Ping(context.Background()).Err(), "Redis container should be reachable")
-
-	prefix := "test:" + uuid.New().String()[:8] + ":"
-	client := pkgredis.NewPrefixedClient(rawClient, prefix)
-
-	t.Cleanup(func() { _ = client.Close() })
-
+	k := newSharedKeyRedis(t, 0)
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	w, err := NewRedisQueueWriter(withTestService(DefaultRedisQueueWriterConfig()), client, log)
+	cfg := withTestService(DefaultRedisQueueWriterConfig())
+	cfg.QueueKey = k.queue
+	w, err := NewRedisQueueWriter(cfg, k.client, log)
 	require.NoError(t, err)
-
-	return w, client
+	return w, k
 }
 
 func TestRedisQueueWriter_Integration_RoundTrip(t *testing.T) {
-	w, client := setupRedisWriter(t)
+	w, k := setupRedisWriter(t)
 	ctx := context.Background()
 
 	// Create events with known data
@@ -54,23 +42,18 @@ func TestRedisQueueWriter_Integration_RoundTrip(t *testing.T) {
 	err := w.WriteBatch(ctx, events)
 	require.NoError(t, err)
 
-	// Verify queue length via LLen
-	queueLen, err := client.LLen(ctx, "audit:fallback:queue")
+	// AIN-347 AC-21: the queue key is stored exactly as configured, without the client's
+	// prefix, so every service and the audit service meet on it.
+	queueLen, err := k.raw.LLen(ctx, k.queue).Result()
 	require.NoError(t, err)
 	assert.Equal(t, int64(3), queueLen, "3 events in queue")
-
-	// Pop all via RPOP (FIFO: LPUSH + RPOP = queue semantics)
-	// RPOP from the prefixed key — we need the raw client for RPOP
-	// since RedisClient interface doesn't expose it (it's consumer-side, Story 2-6).
-	// NOTE: fullKey couples to PrefixedClient.GetPrefix() internals — this is acceptable
-	// because the service-side consumer (Story 2-6) must know the full key to BRPOP.
-	fullKey := client.GetPrefix() + "audit:fallback:queue"
-	rawAddr := sharedRedisAddr
-	rawClient := redis.NewClient(&redis.Options{Addr: rawAddr})
-	defer rawClient.Close()
+	k.requireNotPrefixed(t, k.queue)
+	ttl, err := k.raw.TTL(ctx, k.queue).Result()
+	require.NoError(t, err)
+	assert.Greater(t, ttl, 6*24*time.Hour, "the queue TTL is set on the same key")
 
 	for i := 0; i < 3; i++ {
-		raw, err := rawClient.RPop(ctx, fullKey).Result()
+		raw, err := k.raw.RPop(ctx, k.queue).Result()
 		require.NoError(t, err)
 
 		var decoded FinalAuditEvent
@@ -87,7 +70,7 @@ func TestRedisQueueWriter_Integration_RoundTrip(t *testing.T) {
 }
 
 func TestRedisQueueWriter_Integration_LargeEventBatch(t *testing.T) {
-	w, client := setupRedisWriter(t)
+	w, k := setupRedisWriter(t)
 	ctx := context.Background()
 
 	const batchSize = 100
@@ -100,18 +83,12 @@ func TestRedisQueueWriter_Integration_LargeEventBatch(t *testing.T) {
 	err := w.WriteBatch(ctx, events)
 	require.NoError(t, err)
 
-	// Verify LLen
-	queueLen, err := client.LLen(ctx, "audit:fallback:queue")
+	queueLen, err := k.raw.LLen(ctx, k.queue).Result()
 	require.NoError(t, err)
 	assert.Equal(t, int64(batchSize), queueLen, "all 100 events in queue")
 
-	// Pop all and verify count (see RoundTrip test for key coupling note)
-	fullKey := client.GetPrefix() + "audit:fallback:queue"
-	rawClient := redis.NewClient(&redis.Options{Addr: sharedRedisAddr})
-	defer rawClient.Close()
-
 	for i := 0; i < batchSize; i++ {
-		raw, err := rawClient.RPop(ctx, fullKey).Result()
+		raw, err := k.raw.RPop(ctx, k.queue).Result()
 		require.NoError(t, err, "RPOP event %d", i)
 
 		var decoded FinalAuditEvent
@@ -120,7 +97,7 @@ func TestRedisQueueWriter_Integration_LargeEventBatch(t *testing.T) {
 	}
 
 	// Queue should be empty
-	queueLen, err = client.LLen(ctx, "audit:fallback:queue")
+	queueLen, err = k.raw.LLen(ctx, k.queue).Result()
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), queueLen, "queue drained")
 }

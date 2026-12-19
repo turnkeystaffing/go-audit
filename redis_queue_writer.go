@@ -24,8 +24,14 @@ const defaultPIIRetentionTTL = 7 * 24 * time.Hour
 // RedisQueueWriterConfig configures the RedisQueueWriter.
 // Redis connection is injected via RedisClient, not configured here (per P3).
 type RedisQueueWriterConfig struct {
-	ServiceName  string        // Producer service name stamped into each queued event's metadata.service (required)
-	QueueKey     string        // Redis List key for fallback queue (default: "audit:fallback:queue")
+	ServiceName string // Producer service name stamped into each queued event's metadata.service (required)
+	QueueKey    string // Redis List key for fallback queue, stored as given whatever the client's prefix (default: "audit:fallback:queue")
+	// Client is an optional dedicated client for the fallback queue, such as a connection to
+	// the audit service's own Redis. NewProducerRouter uses it instead of its RedisClient for
+	// the queue (and adds the Redis tier with it even without a RedisClient); the router's
+	// metrics stay on RedisClient. NewRedisQueueWriter ignores it: it takes its client as an
+	// argument.
+	Client       pkgredis.RedisClient
 	MaxQueueSize int64         // Maximum queue length before rejecting writes (default: 10000, 0 = unlimited)
 	QueueTTL     time.Duration // TTL on the queue key to bound PII retention (default: 7 days, 0 = no expiry)
 }
@@ -96,7 +102,7 @@ func NewRedisQueueWriter(cfg RedisQueueWriterConfig, redisClient pkgredis.RedisC
 	}
 
 	return &RedisQueueWriter{
-		redis:        redisClient,
+		redis:        sharedKeysClient(redisClient, log, "redis queue writer", cfg.QueueKey),
 		serviceName:  cfg.ServiceName,
 		queueKey:     cfg.QueueKey,
 		maxQueueSize: cfg.MaxQueueSize,

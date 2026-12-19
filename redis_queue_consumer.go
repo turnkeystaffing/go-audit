@@ -125,7 +125,7 @@ func NewRedisQueueConsumer(cfg RedisQueueConsumerConfig, redisClient redis.Redis
 	}
 
 	return &RedisQueueConsumer{
-		redisClient:   redisClient,
+		redisClient:   sharedKeysClient(redisClient, log, "redis queue consumer", cfg.QueueKey),
 		auditRouter:   router,
 		queueKey:      cfg.QueueKey,
 		brpopTimeout:  cfg.BRPOPTimeout,

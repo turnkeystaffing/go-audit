@@ -13,39 +13,34 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	pkgredis "github.com/turnkeystaffing/go-redis"
 )
 
-// setupRedisConsumer creates a RedisQueueConsumer backed by a real Redis testcontainer.
-// Uses a unique prefix per test to avoid key collisions.
-// Returns the consumer (not started), the Redis client, and the capturing router.
-func setupRedisConsumer(t *testing.T) (*RedisQueueConsumer, pkgredis.RedisClient, *capturingLogger) {
+// setupRedisConsumer creates a RedisQueueConsumer backed by a real Redis testcontainer, on
+// a PrefixedClient like the audit service's, reading literal keys unique to the test.
+// Returns the consumer (not started), the Redis setup, and the capturing router.
+func setupRedisConsumer(t *testing.T) (*RedisQueueConsumer, sharedKeyRedis, *capturingLogger) {
 	t.Helper()
-
-	rawClient := redis.NewClient(&redis.Options{
-		Addr: sharedRedisAddr,
-	})
-	require.NoError(t, rawClient.Ping(context.Background()).Err(), "Redis container should be reachable")
-
-	prefix := "test:" + uuid.New().String()[:8] + ":"
-	client := pkgredis.NewPrefixedClient(rawClient, prefix)
-
-	t.Cleanup(func() { _ = client.Close() })
-
+	k := newSharedKeyRedis(t, 0)
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	router := &capturingLogger{}
+	consumer := NewRedisQueueConsumer(RedisQueueConsumerConfig{
+		QueueKey:      k.queue,
+		DeadLetterKey: k.dead,
+		BRPOPTimeout:  200 * time.Millisecond, // fast for tests
+	}, k.client, router, log)
+	return consumer, k, router
+}
 
-	cfg := RedisQueueConsumerConfig{
-		QueueKey:     "audit:fallback:queue",
-		BRPOPTimeout: 200 * time.Millisecond, // fast for tests
-	}
-	consumer := NewRedisQueueConsumer(cfg, client, router, log)
-
-	return consumer, client, router
+// newTestQueueWriter is a producer's writer on the same literal queue key as k's consumer.
+func newTestQueueWriter(t *testing.T, k sharedKeyRedis) *RedisQueueWriter {
+	t.Helper()
+	cfg := withTestService(DefaultRedisQueueWriterConfig())
+	cfg.QueueKey = k.queue
+	writer, err := NewRedisQueueWriter(cfg, k.client, slog.New(slog.NewTextHandler(os.Stdout, nil)))
+	require.NoError(t, err)
+	return writer
 }
 
 // capturingLogger captures routed events for assertion.
@@ -76,14 +71,11 @@ func (c *capturingLogger) getEvents() []*AuditEvent {
 // TestRedisQueueConsumer_Integration_EndToEnd verifies producer → Redis → consumer → router
 // with a real Redis testcontainer, testing BRPOP, deserialization, and routing.
 func TestRedisQueueConsumer_Integration_EndToEnd(t *testing.T) {
-	consumer, client, router := setupRedisConsumer(t)
+	consumer, k, router := setupRedisConsumer(t)
 	ctx := context.Background()
 
 	// Push events via RedisQueueWriter (producer side)
-	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	writerCfg := DefaultRedisQueueWriterConfig()
-	writer, err := NewRedisQueueWriter(withTestService(writerCfg), client, log)
-	require.NoError(t, err)
+	writer := newTestQueueWriter(t, k)
 
 	events := make([]FinalAuditEvent, 5)
 	for i := range events {
@@ -94,7 +86,7 @@ func TestRedisQueueConsumer_Integration_EndToEnd(t *testing.T) {
 	require.NoError(t, writer.WriteBatch(ctx, events))
 
 	// Verify events are in Redis
-	queueLen, err := client.LLen(ctx, "audit:fallback:queue")
+	queueLen, err := k.raw.LLen(ctx, k.queue).Result()
 	require.NoError(t, err)
 	assert.Equal(t, int64(5), queueLen)
 
@@ -112,21 +104,18 @@ func TestRedisQueueConsumer_Integration_EndToEnd(t *testing.T) {
 	require.Len(t, routed, 5)
 
 	// Verify queue is empty
-	queueLen, err = client.LLen(ctx, "audit:fallback:queue")
+	queueLen, err = k.raw.LLen(ctx, k.queue).Result()
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), queueLen)
 }
 
 // TestRedisQueueConsumer_Integration_FIFO verifies events are routed in FIFO order.
 func TestRedisQueueConsumer_Integration_FIFO(t *testing.T) {
-	consumer, client, router := setupRedisConsumer(t)
+	consumer, k, router := setupRedisConsumer(t)
 	ctx := context.Background()
 
 	// Push events with sequential actions: "event-0", "event-1", ... "event-9"
-	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	writerCfg := DefaultRedisQueueWriterConfig()
-	writer, err := NewRedisQueueWriter(withTestService(writerCfg), client, log)
-	require.NoError(t, err)
+	writer := newTestQueueWriter(t, k)
 
 	const count = 10
 	events := make([]FinalAuditEvent, count)
@@ -159,14 +148,11 @@ func TestRedisQueueConsumer_Integration_FIFO(t *testing.T) {
 // TestRedisQueueConsumer_Integration_MalformedEvent verifies malformed entries
 // are skipped and valid entries are still processed.
 func TestRedisQueueConsumer_Integration_MalformedEvent(t *testing.T) {
-	consumer, client, router := setupRedisConsumer(t)
+	consumer, k, router := setupRedisConsumer(t)
 	ctx := context.Background()
 
 	// Push a valid event via writer
-	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	writerCfg := DefaultRedisQueueWriterConfig()
-	writer, err := NewRedisQueueWriter(withTestService(writerCfg), client, log)
-	require.NoError(t, err)
+	writer := newTestQueueWriter(t, k)
 
 	validEvent := createTestFinalEvent()
 	require.NoError(t, writer.WriteBatch(ctx, []FinalAuditEvent{validEvent}))
@@ -174,7 +160,7 @@ func TestRedisQueueConsumer_Integration_MalformedEvent(t *testing.T) {
 	// Push malformed JSON directly via LPUSH (goes to head of list).
 	// BRPOP pops from tail, so the valid event (pushed first) is consumed first,
 	// then the malformed entry. Both are consumed; malformed is skipped.
-	_, err = client.LPush(ctx, "audit:fallback:queue", "not-valid-json{{{")
+	_, err := k.raw.LPush(ctx, k.queue, "not-valid-json{{{").Result()
 	require.NoError(t, err)
 
 	// Start consumer — should skip malformed and process valid
@@ -194,7 +180,7 @@ func TestRedisQueueConsumer_Integration_MalformedEvent(t *testing.T) {
 	assert.Equal(t, validEvent.ID, routed[0].ID)
 
 	// Queue should be empty (both entries consumed — malformed skipped, valid routed)
-	queueLen, err := client.LLen(ctx, "audit:fallback:queue")
+	queueLen, err := k.raw.LLen(ctx, k.queue).Result()
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), queueLen)
 }
@@ -222,14 +208,11 @@ func TestRedisQueueConsumer_Integration_GracefulShutdown(t *testing.T) {
 // TestRedisQueueConsumer_Integration_ProducerConsumerRoundTrip exercises the full
 // RedisQueueWriter → Redis → RedisQueueConsumer pipeline including field preservation.
 func TestRedisQueueConsumer_Integration_ProducerConsumerRoundTrip(t *testing.T) {
-	consumer, client, router := setupRedisConsumer(t)
+	consumer, k, router := setupRedisConsumer(t)
 	ctx := context.Background()
 
 	// Build a detailed event with all fields populated
-	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	writerCfg := DefaultRedisQueueWriterConfig()
-	writer, err := NewRedisQueueWriter(withTestService(writerCfg), client, log)
-	require.NoError(t, err)
+	writer := newTestQueueWriter(t, k)
 
 	original := createTestFinalEvent()
 	original.Action = "user.login"
@@ -276,33 +259,20 @@ func TestRedisQueueConsumer_Integration_ProducerConsumerRoundTrip(t *testing.T) 
 // reserved name and other spellings of it, a control or format character, upper case) are moved
 // to audit:fallback:deadletter (with a TTL), and the valid event among them is still delivered.
 func TestRedisQueueConsumer_Integration_InvalidServiceDeadLettered(t *testing.T) {
-	rawClient := redis.NewClient(&redis.Options{Addr: sharedRedisAddr})
-	require.NoError(t, rawClient.Ping(context.Background()).Err(), "Redis container should be reachable")
-	prefix := "test:" + uuid.New().String()[:8] + ":"
-	client := pkgredis.NewPrefixedClient(rawClient, prefix)
-	t.Cleanup(func() { _ = client.Close() })
-
-	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	router := &capturingLogger{}
-	consumer := NewRedisQueueConsumer(RedisQueueConsumerConfig{
-		QueueKey:     DefaultFallbackQueueKey,
-		BRPOPTimeout: 200 * time.Millisecond,
-	}, client, router, log)
+	consumer, k, router := setupRedisConsumer(t)
 	ctx := context.Background()
 
 	queueRaw := func(metadata map[string]interface{}) string {
 		data, err := json.Marshal(FinalAuditEvent{AuditEvent: AuditEvent{ID: uuid.New(), Action: "a", ContextData: metadata}})
 		require.NoError(t, err)
-		_, err = client.LPush(ctx, DefaultFallbackQueueKey, string(data))
+		_, err = k.raw.LPush(ctx, k.queue, string(data)).Result()
 		require.NoError(t, err)
 		return string(data)
 	}
 	noService := queueRaw(map[string]interface{}{"k": "v"})
 
-	writer, err := NewRedisQueueWriter(withTestService(DefaultRedisQueueWriterConfig()), client, log)
-	require.NoError(t, err)
 	valid := createTestFinalEvent()
-	require.NoError(t, writer.WriteBatch(ctx, []FinalAuditEvent{valid}))
+	require.NoError(t, newTestQueueWriter(t, k).WriteBatch(ctx, []FinalAuditEvent{valid}))
 
 	tooLong := queueRaw(map[string]interface{}{"service": strings.Repeat("s", 101)})
 	reserved := queueRaw(map[string]interface{}{"service": "audit-service"})        // AC-18
@@ -314,7 +284,7 @@ func TestRedisQueueConsumer_Integration_InvalidServiceDeadLettered(t *testing.T)
 
 	require.NoError(t, consumer.Start(ctx))
 	require.Eventually(t, func() bool {
-		n, lenErr := client.LLen(ctx, DefaultFallbackDeadLetterKey)
+		n, lenErr := k.raw.LLen(ctx, k.dead).Result()
 		return lenErr == nil && n == 8 && len(router.getEvents()) == 1
 	}, 5*time.Second, 50*time.Millisecond)
 	require.NoError(t, consumer.Shutdown(ctx))
@@ -324,15 +294,19 @@ func TestRedisQueueConsumer_Integration_InvalidServiceDeadLettered(t *testing.T)
 	assert.Equal(t, valid.ID, routed[0].ID)
 	assert.Equal(t, testServiceName, routed[0].ContextData["service"])
 
-	deadLettered, err := rawClient.LRange(ctx, prefix+DefaultFallbackDeadLetterKey, 0, -1).Result()
+	// AIN-347 AC-21: the dead-letter list, its TTL and the queue are stored exactly as
+	// configured, though the consumer's client has its own prefix.
+	deadLettered, err := k.raw.LRange(ctx, k.dead, 0, -1).Result()
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{noService, tooLong, reserved, controlChar, formatChar, reservedCase, reservedPadded, upperCase}, deadLettered)
+	k.requireNotPrefixed(t, k.dead)
 
-	ttl, err := rawClient.TTL(ctx, prefix+DefaultFallbackDeadLetterKey).Result()
+	ttl, err := k.raw.TTL(ctx, k.dead).Result()
 	require.NoError(t, err)
 	assert.Greater(t, ttl, 6*24*time.Hour, "the dead-letter list expires after about 7 days")
 
-	queueLen, err := client.LLen(ctx, DefaultFallbackQueueKey)
+	queueLen, err := k.raw.LLen(ctx, k.queue).Result()
 	require.NoError(t, err)
 	assert.Zero(t, queueLen)
+	k.requireNotPrefixed(t, k.queue)
 }

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	pkgredis "github.com/turnkeystaffing/go-redis"
@@ -140,14 +139,12 @@ func TestIntegration_ProducerRouter_RecoveryReplay(t *testing.T) {
 // audit service unreachable, the event queued in Redis carries the router's service name in
 // metadata.service (replacing the app's), and the caller's ContextData map is unchanged.
 func TestIntegration_ProducerRouter_RedisFallbackStampsService(t *testing.T) {
-	rawClient := redis.NewClient(&redis.Options{Addr: sharedRedisAddr})
-	require.NoError(t, rawClient.Ping(context.Background()).Err(), "Redis container should be reachable")
-	client := pkgredis.NewPrefixedClient(rawClient, "test:"+uuid.New().String()[:8]+":")
-	t.Cleanup(func() { _ = client.Close() })
+	k := newSharedKeyRedis(t, 0)
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	cfg := testIntegrationProducerConfig(t, "http://localhost:1", client) // connection refused
+	cfg := testIntegrationProducerConfig(t, "http://localhost:1", k.client) // connection refused
 	cfg.HTTP.ServiceName = "email-service"
+	cfg.RedisQueue.QueueKey = k.queue
 
 	pr, err := NewProducerRouter(cfg, log)
 	require.NoError(t, err)
@@ -160,12 +157,18 @@ func TestIntegration_ProducerRouter_RedisFallbackStampsService(t *testing.T) {
 	require.NoError(t, pr.Router.Log(ctx, event))
 
 	require.Eventually(t, func() bool {
-		n, lenErr := client.LLen(ctx, DefaultFallbackQueueKey)
+		n, lenErr := k.raw.LLen(ctx, k.queue).Result()
 		return lenErr == nil && n == 1
 	}, 10*time.Second, 50*time.Millisecond, "the event should fall back to the Redis queue")
 	require.NoError(t, pr.Router.Shutdown(ctx))
+	// AIN-347 AC-21: the producer's client has its own prefix; the queue key does not get
+	// it, while the router's metrics (published at start) keep it.
+	k.requireNotPrefixed(t, k.queue)
+	metrics, err := k.raw.Exists(ctx, k.prefix+"audit:metrics:latest").Result()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), metrics, "metrics stay under the service's prefix")
 
-	popped, err := client.BRPop(ctx, time.Second, DefaultFallbackQueueKey)
+	popped, err := k.raw.BRPop(ctx, time.Second, k.queue).Result()
 	require.NoError(t, err)
 	require.Len(t, popped, 2)
 	var queued struct {
@@ -179,4 +182,42 @@ func TestIntegration_ProducerRouter_RedisFallbackStampsService(t *testing.T) {
 
 	assert.Equal(t, map[string]interface{}{"service": "app-service", "order_id": "o-1"}, callerMap,
 		"the caller's ContextData map is unchanged")
+}
+
+// AIN-347 AC-21: a dedicated queue client (RedisQueue.Client, e.g. a connection to the audit
+// service's own Redis) takes the fallback queue instead of the service's RedisClient, also
+// when the service passes no RedisClient at all; the queue key is stored as configured.
+func TestIntegration_ProducerRouter_DedicatedQueueClient(t *testing.T) {
+	for name, withServiceClient := range map[string]bool{"with service client": true, "without service client": false} {
+		t.Run(name, func(t *testing.T) {
+			service := newSharedKeyRedis(t, 0)
+			audit := newSharedKeyRedis(t, 1) // the audit Redis: another database here
+			audit.queue = service.queue
+
+			log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+			cfg := testIntegrationProducerConfig(t, "http://localhost:1", nil) // connection refused
+			if withServiceClient {
+				cfg.RedisClient = service.client
+			}
+			cfg.RedisQueue.QueueKey = service.queue
+			cfg.RedisQueue.Client = audit.client
+
+			pr, err := NewProducerRouter(cfg, log)
+			require.NoError(t, err)
+			ctx := context.Background()
+			require.NoError(t, pr.Router.Start(ctx))
+			require.NoError(t, pr.Router.Log(ctx, createIntegrationTestEvent(t)))
+
+			require.Eventually(t, func() bool {
+				n, lenErr := audit.raw.LLen(ctx, audit.queue).Result()
+				return lenErr == nil && n == 1
+			}, 10*time.Second, 50*time.Millisecond, "the event should land in the dedicated client's Redis")
+			require.NoError(t, pr.Router.Shutdown(ctx))
+
+			audit.requireNotPrefixed(t, audit.queue)
+			n, err := service.raw.Exists(ctx, service.queue, service.prefix+service.queue).Result()
+			require.NoError(t, err)
+			assert.Zero(t, n, "nothing is queued through the service's own client")
+		})
+	}
 }

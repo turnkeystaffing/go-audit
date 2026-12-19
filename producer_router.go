@@ -9,13 +9,15 @@ import (
 )
 
 // ProducerRouterConfig configures the NewProducerRouter factory for producer-side audit wiring.
-// When RedisClient is provided: three-tier chain HTTPWriter → RedisQueueWriter → FileWriter.
-// When RedisClient is nil: two-tier chain HTTPWriter → FileWriter (Redis skipped entirely).
+// When RedisClient or RedisQueue.Client is provided: three-tier chain HTTPWriter →
+// RedisQueueWriter → FileWriter. When neither is: two-tier chain HTTPWriter → FileWriter
+// (Redis skipped entirely). The queue uses RedisQueue.Client when set, else RedisClient;
+// either way its key is stored as configured, without the client's prefix (AIN-347 AC-21).
 type ProducerRouterConfig struct {
 	HTTP          HTTPWriterConfig         // HTTPWriter configuration (BaseURL, ServiceName, etc.)
 	TokenProvider authclient.TokenProvider // OAuth token provider for HTTPWriter authentication
-	RedisClient   pkgredis.RedisClient     // Redis client for RedisQueueWriter (nil = skip Redis tier)
-	RedisQueue    RedisQueueWriterConfig   // RedisQueueWriter configuration (optional, defaults applied; ServiceName defaults to HTTP.ServiceName and must match it)
+	RedisClient   pkgredis.RedisClient     // Redis client for the router's metrics and, without RedisQueue.Client, for RedisQueueWriter (nil = no metrics in Redis)
+	RedisQueue    RedisQueueWriterConfig   // RedisQueueWriter configuration (optional, defaults applied; ServiceName defaults to HTTP.ServiceName and must match it; Client is a dedicated queue client)
 	FileDir       string                   // FileWriter output directory (required)
 	FileReplay    FileReplayConfig         // FileReplayer configuration (optional, defaults from FileDir)
 	RouterConfig  *AuditConfig             // Pipeline config override (optional, defaults applied)
@@ -29,8 +31,9 @@ type ProducerRouter struct {
 }
 
 // NewProducerRouter creates an AuditRouter configured with DispatchChain strategy.
-// When RedisClient is provided: HTTPWriter → RedisQueueWriter → FileWriter (three-tier).
-// When RedisClient is nil: HTTPWriter → FileWriter (two-tier, Redis skipped).
+// When RedisClient or RedisQueue.Client is provided: HTTPWriter → RedisQueueWriter →
+// FileWriter (three-tier); the queue uses RedisQueue.Client when set, else RedisClient.
+// When neither is: HTTPWriter → FileWriter (two-tier, Redis skipped).
 // A FileReplayer is wired to the HTTPWriter for automatic recovery replay.
 //
 // Panics on nil dependencies (fail-fast pattern). Returns error for configuration issues.
@@ -89,9 +92,13 @@ func NewProducerRouter(cfg ProducerRouterConfig, log *slog.Logger) (*ProducerRou
 		}
 		return nil, fmt.Errorf("producer router: RedisQueue.ServiceName differs from HTTP.ServiceName")
 	}
-	if cfg.RedisClient != nil {
+	queueClient := cfg.RedisQueue.Client
+	if queueClient == nil {
+		queueClient = cfg.RedisClient
+	}
+	if queueClient != nil {
 		cfg.RedisQueue.Validate()
-		redisWriter, redisErr := NewRedisQueueWriter(cfg.RedisQueue, cfg.RedisClient, log)
+		redisWriter, redisErr := NewRedisQueueWriter(cfg.RedisQueue, queueClient, log)
 		if redisErr != nil {
 			return nil, fmt.Errorf("producer router: redis queue writer: %w", redisErr)
 		}
