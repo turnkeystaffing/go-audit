@@ -22,15 +22,19 @@ const DefaultFallbackQueueKey = "audit:fallback:queue"
 const defaultPIIRetentionTTL = 7 * 24 * time.Hour
 
 // RedisQueueWriterConfig configures the RedisQueueWriter.
-// Redis connection is injected via RedisClient, not configured here (per P3).
+//
+// The fallback queue is one list shared by every producer and read by the audit service's
+// consumer: QueueKey is stored exactly as given, never under the client's prefix (AIN-347
+// AC-21). MaxQueueSize and QueueTTL therefore apply to that shared list: one producer's
+// burst counts against the others' room, and each producer's push renews the list's TTL.
 type RedisQueueWriterConfig struct {
 	ServiceName string // Producer service name stamped into each queued event's metadata.service (required)
 	QueueKey    string // Redis List key for fallback queue, stored as given whatever the client's prefix (default: "audit:fallback:queue")
 	// Client is an optional dedicated client for the fallback queue, such as a connection to
-	// the audit service's own Redis. NewProducerRouter uses it instead of its RedisClient for
-	// the queue (and adds the Redis tier with it even without a RedisClient); the router's
-	// metrics stay on RedisClient. NewRedisQueueWriter ignores it: it takes its client as an
-	// argument.
+	// the audit service's own Redis. When set, it is the queue's client: NewRedisQueueWriter
+	// uses it instead of its redisClient argument, and NewProducerRouter instead of its
+	// RedisClient (adding the Redis tier with it even without a RedisClient; the router's
+	// metrics stay on RedisClient).
 	Client       pkgredis.RedisClient
 	MaxQueueSize int64         // Maximum queue length before rejecting writes (default: 10000, 0 = unlimited)
 	QueueTTL     time.Duration // TTL on the queue key to bound PII retention (default: 7 days, 0 = no expiry)
@@ -82,10 +86,17 @@ type RedisQueueWriter struct {
 
 const healthCacheTTL = 30 * time.Second
 
-// NewRedisQueueWriter creates a new Redis-backed fallback queue writer.
+// NewRedisQueueWriter creates a new Redis-backed fallback queue writer on cfg.Client, or on
+// redisClient when cfg.Client is nil. The queue key is stored exactly as configured, through
+// the client's unprefixed view (go-redis v0.3.0+); a client without one is refused with an
+// error, as its prefix would hide the queue from the audit service (see sharedKeysClient,
+// which also explains why a wrapper embedding a go-redis client implements Unprefixed).
 func NewRedisQueueWriter(cfg RedisQueueWriterConfig, redisClient pkgredis.RedisClient, log *slog.Logger) (*RedisQueueWriter, error) {
 	if log == nil {
 		panic("audit: logger is required")
+	}
+	if cfg.Client != nil {
+		redisClient = cfg.Client
 	}
 	if redisClient == nil {
 		panic("audit: redis client is required")
@@ -95,6 +106,10 @@ func NewRedisQueueWriter(cfg RedisQueueWriterConfig, redisClient pkgredis.RedisC
 	if err := ValidateServiceName(cfg.ServiceName); err != nil {
 		return nil, fmt.Errorf("redis queue writer: %w", err)
 	}
+	queueClient, err := sharedKeysClient(redisClient)
+	if err != nil {
+		return nil, fmt.Errorf("redis queue writer: %w", err)
+	}
 
 	if cfg.QueueTTL < 0 {
 		log.Warn("redis queue writer: QueueTTL disabled — PII may persist indefinitely in Redis",
@@ -102,7 +117,7 @@ func NewRedisQueueWriter(cfg RedisQueueWriterConfig, redisClient pkgredis.RedisC
 	}
 
 	return &RedisQueueWriter{
-		redis:        sharedKeysClient(redisClient, log, "redis queue writer", cfg.QueueKey),
+		redis:        queueClient,
 		serviceName:  cfg.ServiceName,
 		queueKey:     cfg.QueueKey,
 		maxQueueSize: cfg.MaxQueueSize,
@@ -158,11 +173,18 @@ func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEv
 		values[i] = data
 	}
 
-	// Push all events in a single atomic LPUSH
-	_, err := w.redis.LPush(ctx, w.queueKey, values...)
+	// Push all events in a single atomic LPUSH. Redis answers with the list's new length,
+	// at least the number pushed; less means nothing was stored (go-redis's noop client, also
+	// what a lazy client falls back to when Redis is unreachable, answers 0), and the router
+	// must try the next tier instead of counting the events delivered.
+	n, err := w.redis.LPush(ctx, w.queueKey, values...)
 	if err != nil {
 		w.invalidateHealthCache()
 		return fmt.Errorf("redis queue writer: LPUSH failed: %w", err)
+	}
+	if n < int64(len(values)) {
+		w.invalidateHealthCache()
+		return fmt.Errorf("redis queue writer: LPUSH not stored (list length %d after pushing %d events)", n, len(values))
 	}
 
 	// Set TTL on queue key to bound PII retention (resets on each write)

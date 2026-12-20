@@ -162,7 +162,8 @@ func TestIntegration_ProducerRouter_RedisFallbackStampsService(t *testing.T) {
 	}, 10*time.Second, 50*time.Millisecond, "the event should fall back to the Redis queue")
 	require.NoError(t, pr.Router.Shutdown(ctx))
 	// AIN-347 AC-21: the producer's client has its own prefix; the queue key does not get
-	// it, while the router's metrics (published at start) keep it.
+	// it, while the router's metrics keep it (Shutdown publishes them a last time, with a
+	// 30-second TTL, so the key is there now).
 	k.requireNotPrefixed(t, k.queue)
 	metrics, err := k.raw.Exists(ctx, k.prefix+"audit:metrics:latest").Result()
 	require.NoError(t, err)
@@ -218,6 +219,16 @@ func TestIntegration_ProducerRouter_DedicatedQueueClient(t *testing.T) {
 			n, err := service.raw.Exists(ctx, service.queue, service.prefix+service.queue).Result()
 			require.NoError(t, err)
 			assert.Zero(t, n, "nothing is queued through the service's own client")
+
+			// The router's metrics stay on the service's client, never on the queue client.
+			n, err = audit.raw.Exists(ctx, audit.prefix+"audit:metrics:latest", "audit:metrics:latest").Result()
+			require.NoError(t, err)
+			assert.Zero(t, n, "no metrics in the audit Redis")
+			if withServiceClient {
+				n, err = service.raw.Exists(ctx, service.prefix+"audit:metrics:latest").Result()
+				require.NoError(t, err)
+				assert.Equal(t, int64(1), n, "metrics under the service's prefix")
+			}
 		})
 	}
 }

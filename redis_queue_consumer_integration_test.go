@@ -282,6 +282,9 @@ func TestRedisQueueConsumer_Integration_InvalidServiceDeadLettered(t *testing.T)
 	reservedPadded := queueRaw(map[string]interface{}{"service": "audit-service "}) // AC-15, AC-18
 	upperCase := queueRaw(map[string]interface{}{"service": "Email-Service"})       // AC-18
 
+	// The producers' pushes went to the literal queue key, not under the client's prefix.
+	k.requireNotPrefixed(t, k.queue)
+
 	require.NoError(t, consumer.Start(ctx))
 	require.Eventually(t, func() bool {
 		n, lenErr := k.raw.LLen(ctx, k.dead).Result()
@@ -308,5 +311,4 @@ func TestRedisQueueConsumer_Integration_InvalidServiceDeadLettered(t *testing.T)
 	queueLen, err := k.raw.LLen(ctx, k.queue).Result()
 	require.NoError(t, err)
 	assert.Zero(t, queueLen)
-	k.requireNotPrefixed(t, k.queue)
 }
