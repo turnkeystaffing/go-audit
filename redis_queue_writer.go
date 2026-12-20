@@ -38,7 +38,7 @@ type RedisQueueWriterConfig struct {
 	// metrics stay on RedisClient).
 	Client       pkgredis.RedisClient
 	MaxQueueSize int64         // Maximum queue length before rejecting writes (default: 10000, 0 = unlimited)
-	QueueTTL     time.Duration // TTL on the queue key to bound PII retention (default: 7 days, 0 = no expiry)
+	QueueTTL     time.Duration // TTL on the queue key to bound PII retention (0 = the default, 7 days; negative = no expiry)
 }
 
 // DefaultRedisQueueWriterConfig returns a config with sensible defaults.
