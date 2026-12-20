@@ -240,8 +240,8 @@ github.com/turnkeystaffing/go-authclient v0.4.0 h1:NZ9BjWVoSvZ4v18FR9IZgFvNcFlTq
 github.com/turnkeystaffing/go-authclient v0.4.0/go.mod h1:DgeAKToUObrMRURWG5Ui5p1s13rXIaxk9fq2mErdhUc=
 github.com/turnkeystaffing/go-opentelemetry v0.7.3 h1:bL4PPYlEXoE4k11chPq/q975PvvpeC0a3TR0NP489YI=
 github.com/turnkeystaffing/go-opentelemetry v0.7.3/go.mod h1:9SEtLBi8OVP36SHOdU4DikUggid0GunVb5Dtw33vfao=
-github.com/turnkeystaffing/go-redis v0.3.0 h1:eeM+fNrKfrjHXd1SZfGBoyRr3/pjkPQfX3RVI4tWRAs=
-github.com/turnkeystaffing/go-redis v0.3.0/go.mod h1:AyhicMYYRRWtZ/xtsV7lHwUL+dC8hsKg5M1xDD9rwz0=
+github.com/turnkeystaffing/go-redis v0.3.1 h1:tLni3er1pl9HPaKO+bcrf3E68lE+auva8sqHSMGTZwA=
+github.com/turnkeystaffing/go-redis v0.3.1/go.mod h1:AyhicMYYRRWtZ/xtsV7lHwUL+dC8hsKg5M1xDD9rwz0=
 github.com/twitchyliquid64/golang-asm v0.15.1 h1:SU5vSMR7hnwNxj24w34ZyCi/FmDZTkS4MhqMhdFk5YI=
 github.com/twitchyliquid64/golang-asm v0.15.1/go.mod h1:a1lVb/DtPvCB8fslRZhAngC2+aY1QWCk3Cedj/Gdt08=
 github.com/ugorji/go/codec v1.3.1 h1:waO7eEiFDwidsBN6agj1vJQ4AG7lh2yqXyOXqhgQuyY=
