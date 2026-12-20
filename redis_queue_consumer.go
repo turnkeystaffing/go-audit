@@ -65,24 +65,30 @@ func DefaultRedisQueueConsumerConfig() RedisQueueConsumerConfig {
 	}
 }
 
-// Validate checks the config for invalid values. Zero-value defaults are applied by
-// DefaultRedisQueueConsumerConfig() or config.applyDefaults() — Validate only rejects
-// invalid states, not missing ones, to avoid redundant default logic.
+// Validate checks the config for invalid values. It rejects invalid states, not missing
+// ones: an empty QueueKey or DeadLetterKey means its default (NewRedisQueueConsumer applies
+// them), and is checked as that default.
 func (c *RedisQueueConsumerConfig) Validate() error {
 	if c.BRPOPTimeout < 0 {
 		return fmt.Errorf("redis queue consumer: brpop timeout must not be negative")
 	}
-	queueKey, deadLetterKey := c.QueueKey, c.DeadLetterKey
+	queueKey, deadLetterKey := c.keys()
+	if deadLetterKey == queueKey {
+		return fmt.Errorf("redis queue consumer: dead-letter key must differ from the queue key")
+	}
+	return nil
+}
+
+// keys returns the queue and dead-letter keys, an empty one replaced by its default.
+func (c *RedisQueueConsumerConfig) keys() (queueKey, deadLetterKey string) {
+	queueKey, deadLetterKey = c.QueueKey, c.DeadLetterKey
 	if queueKey == "" {
 		queueKey = DefaultFallbackQueueKey
 	}
 	if deadLetterKey == "" {
 		deadLetterKey = DefaultFallbackDeadLetterKey
 	}
-	if deadLetterKey == queueKey {
-		return fmt.Errorf("redis queue consumer: dead-letter key must differ from the queue key")
-	}
-	return nil
+	return queueKey, deadLetterKey
 }
 
 // RedisQueueConsumer is a background goroutine that drains events from the Redis
@@ -117,12 +123,7 @@ func NewRedisQueueConsumer(cfg RedisQueueConsumerConfig, redisClient redis.Redis
 		panic("NewRedisQueueConsumer: log cannot be nil")
 	}
 
-	if cfg.QueueKey == "" {
-		cfg.QueueKey = DefaultFallbackQueueKey
-	}
-	if cfg.DeadLetterKey == "" {
-		cfg.DeadLetterKey = DefaultFallbackDeadLetterKey
-	}
+	cfg.QueueKey, cfg.DeadLetterKey = cfg.keys()
 	if cfg.DeadLetterTTL == 0 {
 		cfg.DeadLetterTTL = defaultPIIRetentionTTL
 	}

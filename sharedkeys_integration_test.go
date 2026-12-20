@@ -76,6 +76,7 @@ func TestIntegration_ProducerRouter_LazyClientWithoutViewFallsToFile(t *testing.
 
 	ctx := context.Background()
 	require.NoError(t, pr.Router.Start(ctx))
+	t.Cleanup(func() { _ = pr.Router.Shutdown(context.Background()) }) // also when an assertion fails
 	event := createIntegrationTestEvent(t)
 	require.NoError(t, pr.Router.Log(ctx, event))
 

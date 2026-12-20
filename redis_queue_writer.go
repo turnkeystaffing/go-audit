@@ -83,6 +83,7 @@ type RedisQueueWriter struct {
 	mu            sync.Mutex
 	lastHealthAt  time.Time
 	lastHealthErr error
+	notStoredErr  error // the last push stored nothing; cleared by a push that is stored
 }
 
 const healthCacheTTL = 30 * time.Second
@@ -90,8 +91,8 @@ const healthCacheTTL = 30 * time.Second
 // NewRedisQueueWriter creates a new Redis-backed fallback queue writer on cfg.Client, or on
 // redisClient when cfg.Client is nil. The queue key is stored exactly as configured, through
 // the client's unprefixed view (go-redis Unprefixable); a client without one is refused with
-// an error, as its keys could not be stored as configured. Such a client implements
-// Unprefixed (a client that adds no prefix returns itself). A wrapper that embeds a go-redis
+// an error, as its keys could not be stored as configured. To be accepted, a client
+// implements Unprefixed (a client that adds no prefix returns itself). A wrapper that embeds a go-redis
 // client inherits its Unprefixed, which bypasses the wrapper for the queue keys; it
 // implements Unprefixed itself to keep its behaviour. A lazy client (go-redis
 // LazyFallbackClient) is accepted before it connects; if the client it then connects to has
@@ -189,12 +190,13 @@ func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEv
 		return fmt.Errorf("redis queue writer: LPUSH failed: %w", err)
 	}
 	if n < int64(len(values)) {
-		// Ping can't see this (the noop client answers it), so the writer's health reports
-		// the failure for the health cache's 30 seconds.
+		// Ping can't see this (the noop client answers it), so Health reports it until a
+		// push is stored.
 		notStored := fmt.Errorf("redis queue writer: LPUSH not stored (list length %d after pushing %d events)", n, len(values))
-		w.updateHealthCache(notStored)
+		w.setNotStored(notStored)
 		return notStored
 	}
+	w.setNotStored(nil)
 
 	// Set TTL on queue key to bound PII retention (resets on each write)
 	if w.queueTTL > 0 {
@@ -212,11 +214,18 @@ func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEv
 	return nil
 }
 
-// Health verifies Redis connectivity via Ping. Results are cached for 30 seconds.
-// The mutex is NOT held during the Redis Ping to avoid blocking WriteBatch.
+// Health reports the last push's "not stored" error until a push is stored, as Ping can't see
+// it (go-redis's noop client answers Ping); otherwise it verifies Redis connectivity via Ping,
+// with results cached for 30 seconds. The mutex is NOT held during the Redis Ping to avoid
+// blocking WriteBatch.
 func (w *RedisQueueWriter) Health(ctx context.Context) error {
 	// Check cache under lock
 	w.mu.Lock()
+	if w.notStoredErr != nil {
+		err := w.notStoredErr
+		w.mu.Unlock()
+		return err
+	}
 	if !w.lastHealthAt.IsZero() && time.Since(w.lastHealthAt) < healthCacheTTL {
 		err := w.lastHealthErr
 		w.mu.Unlock()
@@ -228,6 +237,13 @@ func (w *RedisQueueWriter) Health(ctx context.Context) error {
 	err := w.redis.Ping(ctx)
 	w.updateHealthCache(err)
 	return err
+}
+
+// setNotStored records (or, with nil, clears) the last push's "not stored" error under the mutex.
+func (w *RedisQueueWriter) setNotStored(err error) {
+	w.mu.Lock()
+	w.notStoredErr = err
+	w.mu.Unlock()
 }
 
 // updateHealthCache stores the health check result under the mutex.

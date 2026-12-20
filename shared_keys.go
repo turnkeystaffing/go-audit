@@ -1,13 +1,15 @@
 package audit
 
 import (
-	"errors"
+	"fmt"
 
 	pkgredis "github.com/turnkeystaffing/go-redis"
 )
 
-// errNoUnprefixedView refuses a Redis client that can't reach the shared fallback keys.
-var errNoUnprefixedView = errors.New("redis client offers no unprefixed view (go-redis Unprefixable), so the shared fallback keys can't be stored as configured: implement Unprefixed (a client without a prefix returns itself)")
+// errNoUnprefixedView refuses a Redis client that can't reach the shared fallback keys. It
+// wraps go-redis's ErrNoUnprefixedView, the error a lazy client's failing view returns, so
+// errors.Is matches the startup refusal and the runtime failure alike.
+var errNoUnprefixedView = fmt.Errorf("%w: implement Unprefixed (a client without a prefix returns itself)", pkgredis.ErrNoUnprefixedView)
 
 // sharedKeysClient returns the client the fallback queue and dead-letter list are read and
 // written through: c's unprefixed view (go-redis Unprefixable, v0.3.0+), so those keys are

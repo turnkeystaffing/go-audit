@@ -26,3 +26,5 @@ func (c *oversizedResultClient) Unprefixed() pkgredis.RedisClient     { return c
 func (c *emptyResultClient) Unprefixed() pkgredis.RedisClient         { return c }
 func (c *expireRecorder) Unprefixed() pkgredis.RedisClient            { return c }
 func (c *mockRedisClientWithErrors) Unprefixed() pkgredis.RedisClient { return c }
+func (c *shortPushClient) Unprefixed() pkgredis.RedisClient           { return c }
+func (c ownViewRedis) Unprefixed() pkgredis.RedisClient               { return c }
