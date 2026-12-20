@@ -282,7 +282,8 @@ func TestRedisQueueConsumer_Integration_InvalidServiceDeadLettered(t *testing.T)
 	reservedPadded := queueRaw(map[string]interface{}{"service": "audit-service "}) // AC-15, AC-18
 	upperCase := queueRaw(map[string]interface{}{"service": "Email-Service"})       // AC-18
 
-	// The producers' pushes went to the literal queue key, not under the client's prefix.
+	// The writer's push went to the literal queue key, not under the client's prefix (the
+	// other entries are pushed raw, so only the writer's push could have been prefixed).
 	k.requireNotPrefixed(t, k.queue)
 
 	require.NoError(t, consumer.Start(ctx))

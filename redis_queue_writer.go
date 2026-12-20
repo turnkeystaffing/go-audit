@@ -26,7 +26,8 @@ const defaultPIIRetentionTTL = 7 * 24 * time.Hour
 // The fallback queue is one list shared by every producer and read by the audit service's
 // consumer: QueueKey is stored exactly as given, never under the client's prefix (AIN-347
 // AC-21). MaxQueueSize and QueueTTL therefore apply to that shared list: one producer's
-// burst counts against the others' room, and each producer's push renews the list's TTL.
+// burst counts against the others' room, and each push from a producer with a QueueTTL sets
+// the list's TTL to that producer's value (a producer with QueueTTL disabled leaves it).
 type RedisQueueWriterConfig struct {
 	ServiceName string // Producer service name stamped into each queued event's metadata.service (required)
 	QueueKey    string // Redis List key for fallback queue, stored as given whatever the client's prefix (default: "audit:fallback:queue")
@@ -88,9 +89,14 @@ const healthCacheTTL = 30 * time.Second
 
 // NewRedisQueueWriter creates a new Redis-backed fallback queue writer on cfg.Client, or on
 // redisClient when cfg.Client is nil. The queue key is stored exactly as configured, through
-// the client's unprefixed view (go-redis v0.3.0+); a client without one is refused with an
-// error, as its prefix would hide the queue from the audit service (see sharedKeysClient,
-// which also explains why a wrapper embedding a go-redis client implements Unprefixed).
+// the client's unprefixed view (go-redis Unprefixable); a client without one is refused with
+// an error, as its keys could not be stored as configured. Such a client implements
+// Unprefixed (a client that adds no prefix returns itself). A wrapper that embeds a go-redis
+// client inherits its Unprefixed, which bypasses the wrapper for the queue keys; it
+// implements Unprefixed itself to keep its behaviour. A lazy client (go-redis
+// LazyFallbackClient) is accepted before it connects; if the client it then connects to has
+// no view, its view fails closed (go-redis v0.3.1+) and every push returns an error, so the
+// router goes on to its next tier.
 func NewRedisQueueWriter(cfg RedisQueueWriterConfig, redisClient pkgredis.RedisClient, log *slog.Logger) (*RedisQueueWriter, error) {
 	if log == nil {
 		panic("audit: logger is required")
@@ -183,8 +189,11 @@ func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEv
 		return fmt.Errorf("redis queue writer: LPUSH failed: %w", err)
 	}
 	if n < int64(len(values)) {
-		w.invalidateHealthCache()
-		return fmt.Errorf("redis queue writer: LPUSH not stored (list length %d after pushing %d events)", n, len(values))
+		// Ping can't see this (the noop client answers it), so the writer's health reports
+		// the failure for the health cache's 30 seconds.
+		notStored := fmt.Errorf("redis queue writer: LPUSH not stored (list length %d after pushing %d events)", n, len(values))
+		w.updateHealthCache(notStored)
+		return notStored
 	}
 
 	// Set TTL on queue key to bound PII retention (resets on each write)

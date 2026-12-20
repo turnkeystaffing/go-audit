@@ -72,11 +72,14 @@ func (c *RedisQueueConsumerConfig) Validate() error {
 	if c.BRPOPTimeout < 0 {
 		return fmt.Errorf("redis queue consumer: brpop timeout must not be negative")
 	}
-	deadLetterKey := c.DeadLetterKey
+	queueKey, deadLetterKey := c.QueueKey, c.DeadLetterKey
+	if queueKey == "" {
+		queueKey = DefaultFallbackQueueKey
+	}
 	if deadLetterKey == "" {
 		deadLetterKey = DefaultFallbackDeadLetterKey
 	}
-	if deadLetterKey == c.QueueKey {
+	if deadLetterKey == queueKey {
 		return fmt.Errorf("redis queue consumer: dead-letter key must differ from the queue key")
 	}
 	return nil
