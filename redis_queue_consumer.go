@@ -38,10 +38,11 @@ const deadLetterAttempts = 2
 
 // RedisQueueConsumerConfig configures the RedisQueueConsumer.
 type RedisQueueConsumerConfig struct {
-	QueueKey     string        // Redis list key (default: "audit:fallback:queue")
+	QueueKey     string        // Redis list key, stored exactly as given, never under the client's prefix (default and empty: "audit:fallback:queue")
 	BRPOPTimeout time.Duration // BRPOP blocking timeout (default: 2s — allows shutdown check)
-	// DeadLetterKey is the Redis list that receives events without a valid metadata.service
-	// (default: "audit:fallback:deadletter"; empty = default).
+	// DeadLetterKey is the Redis list that receives events without a valid metadata.service,
+	// stored exactly as given, never under the client's prefix (default:
+	// "audit:fallback:deadletter"; empty = default).
 	DeadLetterKey string
 	// DeadLetterTTL is set on the whole dead-letter list after each push (default: 7 days;
 	// 0 = default; negative = no expiry, not recommended). It limits how long dead-lettered
@@ -64,21 +65,30 @@ func DefaultRedisQueueConsumerConfig() RedisQueueConsumerConfig {
 	}
 }
 
-// Validate checks the config for invalid values. Zero-value defaults are applied by
-// DefaultRedisQueueConsumerConfig() or config.applyDefaults() — Validate only rejects
-// invalid states, not missing ones, to avoid redundant default logic.
+// Validate checks the config for invalid values. It rejects invalid states, not missing
+// ones: an empty QueueKey or DeadLetterKey means its default (NewRedisQueueConsumer applies
+// them), and is checked as that default.
 func (c *RedisQueueConsumerConfig) Validate() error {
 	if c.BRPOPTimeout < 0 {
 		return fmt.Errorf("redis queue consumer: brpop timeout must not be negative")
 	}
-	deadLetterKey := c.DeadLetterKey
-	if deadLetterKey == "" {
-		deadLetterKey = DefaultFallbackDeadLetterKey
-	}
-	if deadLetterKey == c.QueueKey {
+	queueKey, deadLetterKey := c.keys()
+	if deadLetterKey == queueKey {
 		return fmt.Errorf("redis queue consumer: dead-letter key must differ from the queue key")
 	}
 	return nil
+}
+
+// keys returns the queue and dead-letter keys, an empty one replaced by its default.
+func (c *RedisQueueConsumerConfig) keys() (queueKey, deadLetterKey string) {
+	queueKey, deadLetterKey = c.QueueKey, c.DeadLetterKey
+	if queueKey == "" {
+		queueKey = DefaultFallbackQueueKey
+	}
+	if deadLetterKey == "" {
+		deadLetterKey = DefaultFallbackDeadLetterKey
+	}
+	return queueKey, deadLetterKey
 }
 
 // RedisQueueConsumer is a background goroutine that drains events from the Redis
@@ -98,7 +108,10 @@ type RedisQueueConsumer struct {
 	running atomic.Bool
 }
 
-// NewRedisQueueConsumer creates a new queue consumer. Panics on nil dependencies (fail-fast).
+// NewRedisQueueConsumer creates a new queue consumer. Panics on nil dependencies and on a
+// client without an unprefixed view (fail-fast): the queue and dead-letter keys are read and
+// written exactly as configured, through the client's view (go-redis v0.3.0+), so they are
+// the same for every service whatever its prefix (see sharedKeysClient).
 func NewRedisQueueConsumer(cfg RedisQueueConsumerConfig, redisClient redis.RedisClient, router AuditLogger, log *slog.Logger) *RedisQueueConsumer {
 	if redisClient == nil {
 		panic("NewRedisQueueConsumer: redisClient cannot be nil")
@@ -110,9 +123,7 @@ func NewRedisQueueConsumer(cfg RedisQueueConsumerConfig, redisClient redis.Redis
 		panic("NewRedisQueueConsumer: log cannot be nil")
 	}
 
-	if cfg.DeadLetterKey == "" {
-		cfg.DeadLetterKey = DefaultFallbackDeadLetterKey
-	}
+	cfg.QueueKey, cfg.DeadLetterKey = cfg.keys()
 	if cfg.DeadLetterTTL == 0 {
 		cfg.DeadLetterTTL = defaultPIIRetentionTTL
 	}
@@ -123,9 +134,13 @@ func NewRedisQueueConsumer(cfg RedisQueueConsumerConfig, redisClient redis.Redis
 		log.Warn("redis queue consumer: DeadLetterTTL disabled — PII may persist indefinitely in Redis",
 			"dead_letter_key", cfg.DeadLetterKey)
 	}
+	queueClient, err := sharedKeysClient(redisClient)
+	if err != nil {
+		panic(fmt.Sprintf("NewRedisQueueConsumer: %v", err))
+	}
 
 	return &RedisQueueConsumer{
-		redisClient:   redisClient,
+		redisClient:   queueClient,
 		auditRouter:   router,
 		queueKey:      cfg.QueueKey,
 		brpopTimeout:  cfg.BRPOPTimeout,
