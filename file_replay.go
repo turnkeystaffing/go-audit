@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -79,7 +81,11 @@ func calcBackoff(base, max time.Duration, attempt int) time.Duration {
 }
 
 // FileReplayer is a background goroutine that reads JSONL files written by FileWriter
-// and replays them via HTTPWriter when the audit service recovers.
+// and replays them via HTTPWriter when the audit service recovers. Before reading a file it
+// claims it: it renames it to <name>.replay-<unix nanos>.jsonl, through the FileWriter when
+// one is wired (NewProducerRouter does), so the writer starts a new file for later events and
+// only the claimed file is removed after its events are sent (AIN-347 AC-26). A claimed file
+// left by a stopped replay is replayed under its claimed name on the next run.
 // It does NOT implement AuditWriter — it is a lifecycle component with Start()/Shutdown().
 type FileReplayer struct {
 	httpWriter     *HTTPWriter
@@ -89,6 +95,7 @@ type FileReplayer struct {
 	maxBackoff     time.Duration
 	maxFileRetries int // default: 10 — poison pill prevention
 	log            *slog.Logger
+	writer         *FileWriter // the FileWriter writing to directory; claims go through it (nil: plain rename)
 
 	stopCh      chan struct{}
 	doneCh      chan struct{}
@@ -253,6 +260,7 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 		}
 
 		filePath := filepath.Join(fr.directory, f.name)
+		name := f.name
 
 		// Poison pill check: skip files that exceeded max retries
 		if fr.fileRetries[f.name] >= fr.maxFileRetries {
@@ -268,17 +276,29 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 			continue
 		}
 
+		if !isClaimedReplayFile(name) {
+			claimed := claimedReplayName(name)
+			if err := fr.claimFile(filePath, filepath.Join(fr.directory, claimed)); err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					continue // gone since the scan
+				}
+				return fmt.Errorf("file replayer: claim file: %w", err)
+			}
+			name = claimed
+			filePath = filepath.Join(fr.directory, claimed)
+		}
+
 		if err := fr.replayFile(ctx, filePath); err != nil {
-			fr.fileRetries[f.name]++
+			fr.fileRetries[name]++
 			fr.log.Warn("file replayer: file replay failed",
-				"file", f.name,
+				"file", name,
 				"error", err,
-				"retry_count", fr.fileRetries[f.name])
+				"retry_count", fr.fileRetries[name])
 			return err
 		}
 
 		// Successful replay — clear retry counter
-		delete(fr.fileRetries, f.name)
+		delete(fr.fileRetries, name)
 	}
 
 	return nil
@@ -367,6 +387,27 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 		"events", totalEvents)
 
 	return nil
+}
+
+// claimedReplayMarker marks a file name the replayer has claimed (see FileReplayer).
+const claimedReplayMarker = ".replay-"
+
+func isClaimedReplayFile(name string) bool {
+	return strings.Contains(name, claimedReplayMarker)
+}
+
+// claimedReplayName is the name a file is claimed under: audit-2026-01-01.jsonl becomes
+// audit-2026-01-01.replay-<unix nanos>.jsonl, still a .jsonl file the next scan picks up.
+func claimedReplayName(name string) string {
+	return fmt.Sprintf("%s%s%d.jsonl", strings.TrimSuffix(name, ".jsonl"), claimedReplayMarker, time.Now().UnixNano())
+}
+
+// claimFile renames path to dest, through the FileWriter when one is wired.
+func (fr *FileReplayer) claimFile(path, dest string) error {
+	if fr.writer != nil {
+		return fr.writer.claimFile(path, dest)
+	}
+	return os.Rename(path, dest)
 }
 
 // moveToFailed moves a file to a .failed subdirectory for poison pill quarantine.

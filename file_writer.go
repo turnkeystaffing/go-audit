@@ -20,6 +20,7 @@ type FileWriter struct {
 	maxSize       int64
 	log           *slog.Logger
 	currentFile   *os.File
+	currentPath   string // path currentFile was opened at
 	currentSize   int64
 	currentDate   string
 	mu            sync.Mutex
@@ -148,6 +149,13 @@ func (w *FileWriter) ensureFile() error {
 		}
 	}
 
+	// Reopen when the path no longer names the open file (it was removed or renamed,
+	// e.g. by a FileReplayer not wired to this writer): writing on would put events into
+	// a file nobody can read (AIN-347 AC-26).
+	if w.currentFile != nil && !w.pathNamesOpenFile() {
+		w.closeCurrent()
+	}
+
 	// Open file if not already open
 	if w.currentFile == nil {
 		filename := filepath.Join(w.directory, fmt.Sprintf("audit-%s.jsonl", dateFormat))
@@ -164,11 +172,53 @@ func (w *FileWriter) ensureFile() error {
 		}
 
 		w.currentFile = f
+		w.currentPath = filename
 		w.currentSize = stat.Size()
 		w.currentDate = dateFormat
 	}
 
 	return nil
+}
+
+// pathNamesOpenFile reports whether currentPath still names currentFile (mu must be held).
+func (w *FileWriter) pathNamesOpenFile() bool {
+	onDisk, err := os.Stat(w.currentPath)
+	if err != nil {
+		return false
+	}
+	open, err := w.currentFile.Stat()
+	if err != nil {
+		return false
+	}
+	return os.SameFile(onDisk, open)
+}
+
+// closeCurrent closes the open file, logging a close error; the writer opens a new file on
+// its next batch either way (mu must be held).
+func (w *FileWriter) closeCurrent() {
+	if err := w.currentFile.Close(); err != nil {
+		w.log.Warn("Failed to close audit log file", "error", err)
+	}
+	w.currentFile = nil
+	w.currentPath = ""
+	w.currentSize = 0
+}
+
+// claimFile renames path to dest for a FileReplayer. When path is the file this writer has
+// open, the writer closes it first, under its lock, so no batch can be written into dest
+// after the replayer has read it; the next batch opens a new file at path (AIN-347 AC-26).
+func (w *FileWriter) claimFile(path, dest string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.currentFile != nil {
+		if onDisk, err := os.Stat(path); err == nil {
+			if open, err := w.currentFile.Stat(); err == nil && os.SameFile(onDisk, open) {
+				w.closeCurrent()
+			}
+		}
+	}
+	return os.Rename(path, dest)
 }
 
 // rotateFile closes the current file and prepares for a new one.

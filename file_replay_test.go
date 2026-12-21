@@ -704,6 +704,18 @@ func TestFileReplayer_ReplayFiles_SkipsActiveFile(t *testing.T) {
 
 // --- Poison pill test ---
 
+// retriesOf is the retry count of the file with this stem: the replayer counts retries under
+// the name it claimed the file as (stem.replay-<nanos>.jsonl, AIN-347 AC-26).
+func retriesOf(fr *FileReplayer, stem string) int {
+	total := 0
+	for name, n := range fr.fileRetries {
+		if name == stem+".jsonl" || strings.HasPrefix(name, stem+claimedReplayMarker) {
+			total += n
+		}
+	}
+	return total
+}
+
 func TestFileReplayer_ReplayFiles_PoisonPillMovesToFailed(t *testing.T) {
 	srv := newTestAuditServer(t)
 	// Always fail
@@ -724,12 +736,12 @@ func TestFileReplayer_ReplayFiles_PoisonPillMovesToFailed(t *testing.T) {
 	// Attempt 1 — should fail
 	err := fr.replayFiles(context.Background())
 	assert.Error(t, err)
-	assert.Equal(t, 1, fr.fileRetries["audit-poison.jsonl"])
+	assert.Equal(t, 1, retriesOf(fr, "audit-poison"))
 
 	// Attempt 2 — should fail
 	err = fr.replayFiles(context.Background())
 	assert.Error(t, err)
-	assert.Equal(t, 2, fr.fileRetries["audit-poison.jsonl"])
+	assert.Equal(t, 2, retriesOf(fr, "audit-poison"))
 
 	// Attempt 3 — exceeds max, should move to .failed
 	err = fr.replayFiles(context.Background())
@@ -1050,7 +1062,7 @@ func TestFileReplayer_PoisonPillContinuesProcessingSubsequentFiles(t *testing.T)
 	// Attempt 1 — poison file fails, error returned (second file not reached)
 	err := fr.replayFiles(context.Background())
 	assert.Error(t, err)
-	assert.Equal(t, 1, fr.fileRetries["audit-2026-01-01.jsonl"])
+	assert.Equal(t, 1, retriesOf(fr, "audit-2026-01-01"))
 
 	// Attempt 2 — poison file exceeds max retries, moved to .failed; good file then processed
 	err = fr.replayFiles(context.Background())
