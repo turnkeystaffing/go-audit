@@ -164,6 +164,13 @@ func TestFileReplay_ClaimedFileLeftByStoppedReplay_ReplayedNextRun(t *testing.T)
 	writeTestJSONL(t, dir, "audit-2026-01-01.replay-1700000000000000000.jsonl", []FinalAuditEvent{left})
 	ageFile(t, filepath.Join(dir, "audit-2026-01-01.replay-1700000000000000000.jsonl"))
 
+	// A run that fails again keeps the file under the same claimed name.
+	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) }
+	require.Error(t, fr.replayFiles(context.Background()))
+	require.Equal(t, []string{"audit-2026-01-01.replay-1700000000000000000.jsonl"}, jsonlFiles(t, dir), "not claimed again")
+	assert.Equal(t, 1, fr.fileRetries["audit-2026-01-01.replay-1700000000000000000.jsonl"])
+
+	srv.batchHandler = nil
 	require.NoError(t, fr.replayFiles(context.Background()))
 	assert.Equal(t, []string{left.ID.String()}, receivedIDs(srv))
 	assert.Empty(t, jsonlFiles(t, dir), "replayed and removed, not claimed again")
@@ -200,5 +207,95 @@ func TestNewProducerRouter_ReplayerClaimsThroughTheFileWriter(t *testing.T) {
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	require.NoError(t, err)
 	require.NotNil(t, pr.Replayer.writer, "the replayer must claim files through the router's FileWriter")
-	assert.Equal(t, "file", pr.Replayer.writer.Name())
+	var registered *FileWriter
+	for _, w := range pr.Router.writers {
+		if fw, ok := w.(*FileWriter); ok {
+			registered = fw
+		}
+	}
+	assert.Same(t, registered, pr.Replayer.writer, "the same FileWriter the router writes to")
+}
+
+// #2: the wired claim closes the writer's own file under its lock, so a batch can't be
+// written into the claimed file; without the writer (a plain rename) the handle stays open.
+func TestFileReplay_WiredClaim_ClosesTheWritersFileBeforeReading(t *testing.T) {
+	dir := t.TempDir()
+	fw := newClaimTestWriter(t, dir)
+	srv := newTestAuditServer(t)
+	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+	fr.writer = fw
+
+	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+	ageFile(t, todaysFile(dir))
+
+	var openDuringReplay bool
+	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) {
+		fw.mu.Lock()
+		openDuringReplay = fw.currentFile != nil
+		fw.mu.Unlock()
+		var req httpBatchRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(httpIngestionResponse{Accepted: len(req.Events)})
+	}
+	require.NoError(t, fr.replayFiles(context.Background()))
+	assert.False(t, openDuringReplay, "the claim closed the writer's file before the replay read it")
+}
+
+// #10: claiming a file the writer doesn't have open leaves its file open.
+func TestFileWriter_ClaimOtherFile_KeepsItsOwnFileOpen(t *testing.T) {
+	dir := t.TempDir()
+	fw := newClaimTestWriter(t, dir)
+	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+	fw.mu.Lock()
+	open := fw.currentFile
+	fw.mu.Unlock()
+
+	writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{makeTestFinalEvent()})
+	require.NoError(t, fw.claimFile(filepath.Join(dir, "audit-2026-01-01.jsonl"), filepath.Join(dir, "audit-2026-01-01.replay-1.jsonl")))
+
+	fw.mu.Lock()
+	defer fw.mu.Unlock()
+	assert.Same(t, open, fw.currentFile)
+}
+
+// #3: a file claimed earlier holds older events than a new file of the same day, so it is
+// replayed first.
+func TestFileReplay_ClaimedFileReplayedBeforeNewerFileOfSameDay(t *testing.T) {
+	dir := t.TempDir()
+	srv := newTestAuditServer(t)
+	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+
+	older, newer := makeTestFinalEvent(), makeTestFinalEvent()
+	writeTestJSONL(t, dir, "audit-2026-01-01.replay-1700000000000000000.jsonl", []FinalAuditEvent{older})
+	writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{newer})
+	ageFile(t, filepath.Join(dir, "audit-2026-01-01.replay-1700000000000000000.jsonl"))
+	ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
+
+	require.NoError(t, fr.replayFiles(context.Background()))
+	assert.Equal(t, []string{older.ID.String(), newer.ID.String()}, receivedIDs(srv))
+}
+
+// #4: a file that can't be claimed (its claimed name is too long for the file system)
+// counts toward the retry limit like a failed replay, and then no longer blocks the files
+// after it.
+func TestFileReplay_ClaimKeepsFailing_CountedAndLaterFilesReplayed(t *testing.T) {
+	dir := t.TempDir()
+	srv := newTestAuditServer(t)
+	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+	fr.maxFileRetries = 1
+
+	stuck := strings.Repeat("a", 240) + ".jsonl" // +".replay-<19 digits>" exceeds 255 bytes
+	writeTestJSONL(t, dir, stuck, []FinalAuditEvent{makeTestFinalEvent()})
+	good := makeTestFinalEvent()
+	writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{good})
+	ageFile(t, filepath.Join(dir, stuck))
+	ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
+
+	require.Error(t, fr.replayFiles(context.Background()))
+	assert.Equal(t, 1, fr.fileRetries[stuck], "a failed claim counts as a failed attempt")
+
+	require.NoError(t, fr.replayFiles(context.Background()))
+	assert.Equal(t, []string{good.ID.String()}, receivedIDs(srv), "the files after it are replayed")
 }

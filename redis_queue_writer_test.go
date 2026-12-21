@@ -380,6 +380,43 @@ func TestRedisQueueWriter_Shutdown_NeverPushed_SendsNoCommand(t *testing.T) {
 	assert.Contains(t, logBuf.String(), `pending_events="not checked (nothing pushed)"`)
 }
 
+// lpushFailsClient answers the capacity check's LLEN with an empty queue, LPUSH as set, and
+// counts every LLEN (AIN-347 AC-27).
+type lpushFailsClient struct {
+	noCommandsClient
+	lpushReply int64
+	lpushErr   error
+	llens      int
+}
+
+func (c *lpushFailsClient) Unprefixed() pkgredis.RedisClient { return c }
+func (c *lpushFailsClient) LLen(context.Context, string) (int64, error) {
+	c.llens++
+	return 0, nil
+}
+func (c *lpushFailsClient) LPush(context.Context, string, ...interface{}) (int64, error) {
+	return c.lpushReply, c.lpushErr
+}
+
+func TestRedisQueueWriter_Shutdown_PushNotStored_SendsNoCommand(t *testing.T) {
+	for name, client := range map[string]*lpushFailsClient{
+		"push failed":     {lpushErr: errRedis},
+		"push not stored": {lpushReply: 0}, // what go-redis's noop or a disconnected lazy client answers
+	} {
+		t.Run(name, func(t *testing.T) {
+			logBuf := &syncBuffer{}
+			w, err := NewRedisQueueWriter(withTestService(DefaultRedisQueueWriterConfig()), client, bufTestLogger(logBuf))
+			require.NoError(t, err)
+			require.Error(t, w.WriteBatch(context.Background(), []FinalAuditEvent{createTestFinalEvent()}))
+			before := client.llens
+
+			require.NoError(t, w.Shutdown(context.Background()))
+			assert.Equal(t, before, client.llens, "no event was pushed, so shutdown sends no LLEN")
+			assert.Contains(t, logBuf.String(), `pending_events="not checked (nothing pushed)"`)
+		})
+	}
+}
+
 func TestRedisQueueWriter_Shutdown_AfterPush_LogsQueueDepth(t *testing.T) {
 	logBuf := &syncBuffer{}
 	w, err := NewRedisQueueWriter(withTestService(DefaultRedisQueueWriterConfig()), pkgredis.NewMockRedisClient(), bufTestLogger(logBuf))

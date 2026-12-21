@@ -752,9 +752,8 @@ func TestFileReplayer_ReplayFiles_PoisonPillMovesToFailed(t *testing.T) {
 	require.NoError(t, err, ".failed directory should exist")
 	assert.Equal(t, 1, len(failedEntries), "exactly one file should be in .failed directory")
 
-	// Original file should be gone
-	_, statErr := os.Stat(filepath.Join(dir, "audit-poison.jsonl"))
-	assert.True(t, os.IsNotExist(statErr), "original file should be removed")
+	// No file is left to replay, under its own or its claimed name
+	assert.Empty(t, jsonlFiles(t, dir), "the file was moved to .failed")
 }
 
 // --- Serialization round-trip test (Task 3.21) ---

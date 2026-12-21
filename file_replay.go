@@ -106,6 +106,11 @@ type FileReplayer struct {
 const defaultMaxFileRetries = 10
 
 // NewFileReplayer creates a new FileReplayer that replays buffered JSONL files via HTTPWriter.
+// A replayer built here claims files with a plain rename, and the FileWriter only notices at
+// its next batch: a batch being written at that moment can still land in a claimed file. When a
+// FileWriter writes to the same directory, build both through NewProducerRouter, which wires
+// the claim through the writer's lock. Use one directory per producer: replayers or writers of
+// other processes on the same directory are not coordinated.
 func NewFileReplayer(cfg FileReplayConfig, httpWriter *HTTPWriter, log *slog.Logger) (*FileReplayer, error) {
 	if log == nil {
 		panic("audit: logger is required")
@@ -239,9 +244,10 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 		})
 	}
 
-	// Sort by name (includes date, so oldest first)
+	// Oldest first: by name, which includes the date; for the same date, files claimed earlier
+	// (older events, left by a failed or stopped replay) before the unclaimed file.
 	sort.Slice(files, func(i, j int) bool {
-		return files[i].name < files[j].name
+		return replayOrderKey(files[i].name) < replayOrderKey(files[j].name)
 	})
 
 	now := time.Now()
@@ -282,6 +288,13 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 				if errors.Is(err, fs.ErrNotExist) {
 					continue // gone since the scan
 				}
+				// Counted like a failed replay, so a file that can't be claimed is quarantined
+				// after maxFileRetries and stops blocking the files after it.
+				fr.fileRetries[f.name]++
+				fr.log.Warn("file replayer: file claim failed",
+					"file", f.name,
+					"error", err,
+					"retry_count", fr.fileRetries[f.name])
 				return fmt.Errorf("file replayer: claim file: %w", err)
 			}
 			name = claimed
@@ -394,6 +407,16 @@ const claimedReplayMarker = ".replay-"
 
 func isClaimedReplayFile(name string) bool {
 	return strings.Contains(name, claimedReplayMarker)
+}
+
+// replayOrderKey sorts a file by its unclaimed stem, then claimed files (by claim time) before
+// the unclaimed one: "\x00" sorts before the "\x01" of an unclaimed file.
+func replayOrderKey(name string) string {
+	stem := strings.TrimSuffix(name, ".jsonl")
+	if i := strings.Index(stem, claimedReplayMarker); i >= 0 {
+		return stem[:i] + "\x00" + stem[i+len(claimedReplayMarker):] // claim times have 19 digits until 2286
+	}
+	return stem + "\x01"
 }
 
 // claimedReplayName is the name a file is claimed under: audit-2026-01-01.jsonl becomes

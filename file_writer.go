@@ -182,7 +182,15 @@ func (w *FileWriter) ensureFile() error {
 
 // pathNamesOpenFile reports whether currentPath still names currentFile (mu must be held).
 func (w *FileWriter) pathNamesOpenFile() bool {
-	onDisk, err := os.Stat(w.currentPath)
+	return w.isOpenFile(w.currentPath)
+}
+
+// isOpenFile reports whether path names the file this writer has open (mu must be held).
+func (w *FileWriter) isOpenFile(path string) bool {
+	if w.currentFile == nil {
+		return false
+	}
+	onDisk, err := os.Stat(path)
 	if err != nil {
 		return false
 	}
@@ -211,12 +219,8 @@ func (w *FileWriter) claimFile(path, dest string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.currentFile != nil {
-		if onDisk, err := os.Stat(path); err == nil {
-			if open, err := w.currentFile.Stat(); err == nil && os.SameFile(onDisk, open) {
-				w.closeCurrent()
-			}
-		}
+	if w.isOpenFile(path) {
+		w.closeCurrent()
 	}
 	return os.Rename(path, dest)
 }
@@ -228,6 +232,7 @@ func (w *FileWriter) rotateFile() error {
 			return fmt.Errorf("failed to close audit log file: %w", err)
 		}
 		w.currentFile = nil
+		w.currentPath = ""
 		w.currentSize = 0
 	}
 	return nil
@@ -248,6 +253,7 @@ func (w *FileWriter) Shutdown(ctx context.Context) error {
 				"error", err)
 		}
 		w.currentFile = nil
+		w.currentPath = ""
 	}
 
 	w.log.Info("FileWriter shutdown complete")
