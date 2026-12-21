@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pkgredis "github.com/turnkeystaffing/go-redis"
@@ -84,6 +85,8 @@ type RedisQueueWriter struct {
 	lastHealthAt  time.Time
 	lastHealthErr error
 	notStoredErr  error // the last push stored nothing; cleared by a push that is stored
+
+	pushed atomic.Bool // a push was sent; until then Shutdown sends no command (AIN-347 AC-27)
 }
 
 const healthCacheTTL = 30 * time.Second
@@ -184,6 +187,7 @@ func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEv
 	// at least the number pushed; less means nothing was stored (go-redis's noop client, also
 	// what a lazy client falls back to when Redis is unreachable, answers 0), and the router
 	// must try the next tier instead of counting the events delivered.
+	w.pushed.Store(true)
 	n, err := w.redis.LPush(ctx, w.queueKey, values...)
 	if err != nil {
 		w.invalidateHealthCache()
@@ -255,8 +259,15 @@ func (w *RedisQueueWriter) updateHealthCache(err error) {
 }
 
 // Shutdown logs shutdown with remaining queue depth for post-incident analysis.
-// No connections to close — RedisClient lifecycle managed by caller.
+// No connections to close — RedisClient lifecycle managed by caller. A writer that never sent
+// a push doesn't ask Redis for the depth, so a lazy client isn't connected just to shut down
+// (AIN-347 AC-27).
 func (w *RedisQueueWriter) Shutdown(ctx context.Context) error {
+	if !w.pushed.Load() {
+		w.log.Info("redis queue writer shutting down",
+			"queue_key", w.queueKey, "pending_events", "not checked (nothing pushed)")
+		return nil
+	}
 	qLen, err := w.redis.LLen(ctx, w.queueKey)
 	if err != nil {
 		w.log.Info("redis queue writer shutting down",
