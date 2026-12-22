@@ -415,7 +415,7 @@ func TestHTTPWriter_WriteBatch_NilUserID(t *testing.T) {
 
 func TestHTTPWriter_Health_Success(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health/liveness" {
+		if r.URL.Path == "/health/live" {
 			w.WriteHeader(http.StatusOK)
 			fmt.Fprintln(w, `{"status":"healthy"}`)
 			return
@@ -433,7 +433,7 @@ func TestHTTPWriter_Health_Success(t *testing.T) {
 
 func TestHTTPWriter_Health_Failure(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health/liveness" {
+		if r.URL.Path == "/health/live" {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -452,7 +452,7 @@ func TestHTTPWriter_Health_Failure(t *testing.T) {
 func TestHTTPWriter_Health_Cache(t *testing.T) {
 	var requestCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health/liveness" {
+		if r.URL.Path == "/health/live" {
 			requestCount.Add(1)
 			w.WriteHeader(http.StatusOK)
 			return
@@ -478,7 +478,7 @@ func TestHTTPWriter_Health_Cache(t *testing.T) {
 func TestHTTPWriter_Health_CacheInvalidation(t *testing.T) {
 	var healthCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health/liveness" {
+		if r.URL.Path == "/health/live" {
 			healthCount.Add(1)
 			w.WriteHeader(http.StatusOK)
 			return
@@ -539,7 +539,7 @@ func TestHTTPWriter_Name(t *testing.T) {
 
 func TestHTTPWriter_ConcurrentWriteBatchAndHealth(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health/liveness" {
+		if r.URL.Path == "/health/live" {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
@@ -777,7 +777,7 @@ func TestHTTPWriter_WriteBatch_NilContextData(t *testing.T) {
 func TestHTTPWriter_Health_CachedError(t *testing.T) {
 	var healthCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health/liveness" {
+		if r.URL.Path == "/health/live" {
 			healthCount.Add(1)
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return

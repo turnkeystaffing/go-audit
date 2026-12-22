@@ -7,9 +7,11 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -464,5 +466,79 @@ func TestReplayOrderKey(t *testing.T) {
 	}
 	for i := 1; i < len(keys); i++ {
 		assert.Less(t, keys[i-1], keys[i], "position %d", i)
+	}
+}
+
+// AIN-347 AC-28: the audit service serves its liveness probe at GET /health/live (renamed
+// from /health/liveness in get-native-platform fd52485); go-audit must check that path.
+
+// probeServer answers 200 only at path and 404 everywhere else; batches are accepted and
+// their event ids recorded.
+func probeServer(t *testing.T, path string) (*httptest.Server, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var ids []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case path:
+			w.WriteHeader(http.StatusOK)
+		case "/api/v1/events/batch":
+			var req httpBatchRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			mu.Lock()
+			for _, e := range req.Events {
+				ids = append(ids, e.EventID)
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(httpIngestionResponse{Accepted: len(req.Events)})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), ids...)
+	}
+}
+
+func TestHTTPWriter_Health_ChecksHealthLive(t *testing.T) {
+	live, _ := probeServer(t, "/health/live")
+	require.NoError(t, newTestHTTPWriter(t, live.URL).Health(context.Background()), "the audit service's liveness path")
+
+	legacy, _ := probeServer(t, "/health/liveness")
+	require.Error(t, newTestHTTPWriter(t, legacy.URL).Health(context.Background()), "the removed path alone is not healthy")
+}
+
+func TestFileReplay_AuditServiceServingHealthLive_BufferedFileReplayed(t *testing.T) {
+	for name, tc := range map[string]struct {
+		path     string
+		replayed bool
+	}{
+		"serves /health/live":          {"/health/live", true},
+		"serves only /health/liveness": {"/health/liveness", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			srv, received := probeServer(t, tc.path)
+			fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.URL))
+			event := makeTestFinalEvent()
+			writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{event})
+			ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
+
+			require.NoError(t, fr.Start(context.Background()))
+			t.Cleanup(func() { _ = fr.Shutdown(context.Background()) })
+			if tc.replayed {
+				require.Eventually(t, func() bool { return len(received()) == 1 }, 2*time.Second, 10*time.Millisecond)
+				assert.Equal(t, []string{event.ID.String()}, received())
+				return
+			}
+			time.Sleep(200 * time.Millisecond) // many check intervals (1 ms) and backoffs (≤ 5 ms)
+			assert.Empty(t, received(), "an unhealthy check replays nothing")
+			assert.Equal(t, []string{"audit-2026-01-01.jsonl"}, jsonlFiles(t, dir))
+		})
 	}
 }

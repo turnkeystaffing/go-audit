@@ -40,7 +40,7 @@ func newTestAuditServer(t *testing.T) *testAuditServer {
 	s.healthy.Store(true)
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/health/liveness", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/health/live", func(w http.ResponseWriter, r *http.Request) {
 		if s.healthy.Load() {
 			w.WriteHeader(http.StatusOK)
 		} else {
