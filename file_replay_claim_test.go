@@ -301,7 +301,9 @@ func TestFileReplay_ClaimKeepsFailing_SkippedNotCountedLaterFilesReplayed(t *tes
 
 	err := fr.replayFiles(context.Background())
 	require.Error(t, err, "the run reports the failed claims, so the loop backs off")
-	assert.Contains(t, err.Error(), "2 file(s) could not be claimed or quarantined", "one error for all stuck files")
+	assert.Contains(t, err.Error(), "file replayer: 2 file(s) could not be claimed or quarantined", "one error for all stuck files")
+	assert.Contains(t, err.Error(), strings.Repeat("a", 240), "naming the first stuck file's cause")
+	assert.NotContains(t, err.Error(), strings.Repeat("b", 240), "and only the first")
 	assert.Equal(t, []string{good.ID.String()}, receivedIDs(srv), "the files after it are replayed in the same run")
 
 	later := makeTestFinalEvent()
@@ -425,7 +427,7 @@ func TestFileReplay_QuarantineMoveFails_StaysCountedAndSkipped(t *testing.T) {
 		ageFile(t, filepath.Join(dir, "audit-2026-01-"+day+".jsonl"))
 		err := fr.replayFiles(context.Background())
 		require.Error(t, err, "the failed move is reported, so the loop backs off")
-		assert.Contains(t, err.Error(), "1 file(s) could not be claimed or quarantined")
+		assert.Contains(t, err.Error(), "file replayer: 1 file(s) could not be claimed or quarantined")
 		require.Len(t, receivedIDs(srv), i+1, "the file after it is replayed")
 		assert.Equal(t, good.ID.String(), receivedIDs(srv)[i])
 		assert.Equal(t, 1, fr.fileRetries[stuck], "still counted")
@@ -449,7 +451,7 @@ func TestFileReplay_ReplayFailureAfterFailedClaim_ReportsBoth(t *testing.T) {
 	err := fr.replayFiles(context.Background())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "write batch", "the replay failure")
-	assert.Contains(t, err.Error(), "1 file(s) could not be claimed or quarantined", "and the failed claim")
+	assert.Contains(t, err.Error(), "file replayer: 1 file(s) could not be claimed or quarantined", "and the failed claim")
 }
 
 func TestReplayOrderKey(t *testing.T) {
