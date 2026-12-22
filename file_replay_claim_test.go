@@ -146,6 +146,15 @@ func TestFileWriter_FileGoneUnderIt_ReopensOnNextBatch(t *testing.T) {
 	}
 }
 
+// A file still at its path stays open from batch to batch.
+func TestFileWriter_FileAtItsPath_StaysOpen(t *testing.T) {
+	fw := newClaimTestWriter(t, t.TempDir())
+	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+	open := fw.currentFile
+	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+	assert.Same(t, open, fw.currentFile)
+}
+
 // A path the writer can't check (here a directory it can't search for a moment) doesn't mean
 // its file is gone: the open file still takes writes, and closing it would lose the batch.
 func TestFileWriter_PathCannotBeChecked_KeepsItsOpenFile(t *testing.T) {
