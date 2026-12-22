@@ -290,13 +290,18 @@ func TestFileReplay_ClaimKeepsFailing_SkippedNotCountedLaterFilesReplayed(t *tes
 	fr.maxFileRetries = 1
 
 	stuck := strings.Repeat("a", 240) + ".jsonl" // +".replay-<19 digits>" exceeds 255 bytes
+	stuck2 := strings.Repeat("b", 240) + ".jsonl"
 	writeTestJSONL(t, dir, stuck, []FinalAuditEvent{makeTestFinalEvent()})
+	writeTestJSONL(t, dir, stuck2, []FinalAuditEvent{makeTestFinalEvent()})
+	ageFile(t, filepath.Join(dir, stuck2))
 	good := makeTestFinalEvent()
 	writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{good})
 	ageFile(t, filepath.Join(dir, stuck))
 	ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
 
-	require.Error(t, fr.replayFiles(context.Background()), "the run reports the failed claim, so the loop backs off")
+	err := fr.replayFiles(context.Background())
+	require.Error(t, err, "the run reports the failed claims, so the loop backs off")
+	assert.Contains(t, err.Error(), "2 file(s) could not be claimed or quarantined", "one error for all stuck files")
 	assert.Equal(t, []string{good.ID.String()}, receivedIDs(srv), "the files after it are replayed in the same run")
 
 	later := makeTestFinalEvent()
@@ -307,7 +312,7 @@ func TestFileReplay_ClaimKeepsFailing_SkippedNotCountedLaterFilesReplayed(t *tes
 	}
 	assert.Equal(t, []string{good.ID.String(), later.ID.String()}, receivedIDs(srv))
 
-	assert.Equal(t, []string{stuck}, jsonlFiles(t, dir), "its events stay on disk")
+	assert.Equal(t, []string{stuck, stuck2}, jsonlFiles(t, dir), "their events stay on disk")
 	assert.Empty(t, fr.fileRetries, "a failed claim is not counted")
 	assert.NoDirExists(t, filepath.Join(dir, ".failed"), "nothing is quarantined because of the environment")
 }
@@ -395,6 +400,56 @@ func TestFileReplay_ClaimedFileFailingReplay_QuarantinedAfterRetryLimit(t *testi
 	assert.True(t, strings.HasPrefix(failed[0].Name(), "audit-2026-01-01.replay-"), "quarantined under its claimed name: %s", failed[0].Name())
 	assert.Empty(t, jsonlFiles(t, dir))
 	assert.Empty(t, fr.fileRetries)
+}
+
+// A claimed file at its retry limit whose move to .failed fails (its .failed name is too
+// long) stays counted and is skipped on later runs; the files after it are replayed.
+func TestFileReplay_QuarantineMoveFails_StaysCountedAndSkipped(t *testing.T) {
+	dir := t.TempDir()
+	srv := newTestAuditServer(t)
+	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+	fr.maxFileRetries = 1
+
+	// 215+27 = 242-byte stem: the claimed name fits, "<stem>.<19 digits>.jsonl" (268) doesn't.
+	stuck := strings.Repeat("a", 215) + ".replay-1700000000000000000.jsonl"
+	writeTestJSONL(t, dir, stuck, []FinalAuditEvent{makeTestFinalEvent()})
+	ageFile(t, filepath.Join(dir, stuck))
+	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) }
+	require.Error(t, fr.replayFiles(context.Background()))
+	require.Equal(t, 1, fr.fileRetries[stuck])
+	srv.batchHandler = nil
+
+	for i, day := range []string{"02", "03"} {
+		good := makeTestFinalEvent()
+		writeTestJSONL(t, dir, "audit-2026-01-"+day+".jsonl", []FinalAuditEvent{good})
+		ageFile(t, filepath.Join(dir, "audit-2026-01-"+day+".jsonl"))
+		err := fr.replayFiles(context.Background())
+		require.Error(t, err, "the failed move is reported, so the loop backs off")
+		assert.Contains(t, err.Error(), "1 file(s) could not be claimed or quarantined")
+		require.Len(t, receivedIDs(srv), i+1, "the file after it is replayed")
+		assert.Equal(t, good.ID.String(), receivedIDs(srv)[i])
+		assert.Equal(t, 1, fr.fileRetries[stuck], "still counted")
+		assert.Equal(t, []string{stuck}, jsonlFiles(t, dir), "skipped, not replayed again")
+	}
+}
+
+// A replay failure later in the run still reports the files that couldn't be claimed.
+func TestFileReplay_ReplayFailureAfterFailedClaim_ReportsBoth(t *testing.T) {
+	dir := t.TempDir()
+	srv := newTestAuditServer(t)
+	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) }
+
+	stuck := strings.Repeat("a", 240) + ".jsonl"
+	writeTestJSONL(t, dir, stuck, []FinalAuditEvent{makeTestFinalEvent()})
+	writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{makeTestFinalEvent()})
+	ageFile(t, filepath.Join(dir, stuck))
+	ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
+
+	err := fr.replayFiles(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "write batch", "the replay failure")
+	assert.Contains(t, err.Error(), "1 file(s) could not be claimed or quarantined", "and the failed claim")
 }
 
 func TestReplayOrderKey(t *testing.T) {

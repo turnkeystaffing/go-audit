@@ -251,7 +251,7 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 	})
 
 	now := time.Now()
-	var claimErr error // files that couldn't be claimed this run
+	var stuck stuckFiles // files that couldn't be claimed or quarantined this run
 	for _, f := range files {
 		// Active file guard: skip files modified within 60 seconds (G17)
 		if now.Sub(f.modTime) < 60*time.Second {
@@ -273,7 +273,8 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 		// name length) is skipped for this run, not counted: the failure is the
 		// environment's, not the file's, and the writer reuses the unclaimed name. Its
 		// events stay on disk and the claim is tried again on the next run; the files
-		// after it are still replayed. The run returns an error, so the loop backs off.
+		// after it are still replayed. The run returns an error (one for all stuck files),
+		// so the loop backs off.
 		if !isClaimedReplayFile(name) {
 			claimed := claimedReplayName(name)
 			if err := fr.claimFile(filePath, filepath.Join(fr.directory, claimed)); err != nil {
@@ -283,7 +284,7 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 				fr.log.Warn("file replayer: file claim failed",
 					"file", f.name,
 					"error", err)
-				claimErr = errors.Join(claimErr, fmt.Errorf("file replayer: claim file: %w", err))
+				stuck.add(fmt.Errorf("file replayer: claim file: %w", err))
 				continue
 			}
 			name = claimed
@@ -300,6 +301,7 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 				fr.log.Error("file replayer: failed to move file",
 					"file", name,
 					"error", err)
+				stuck.add(err)
 				continue // still counted: skipped on later runs, the move is tried again
 			}
 			delete(fr.fileRetries, name)
@@ -307,7 +309,10 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 		}
 
 		if err := fr.replayFile(ctx, filePath); err != nil {
-			fr.recordFailure(name, "file replayer: file replay failed", err)
+			fr.recordFailure(name, err)
+			if stuckErr := stuck.err(); stuckErr != nil {
+				return fmt.Errorf("%w; %w", err, stuckErr)
+			}
 			return err
 		}
 
@@ -315,7 +320,29 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 		delete(fr.fileRetries, name)
 	}
 
-	return claimErr
+	return stuck.err()
+}
+
+// stuckFiles sums up the files a run skipped because the file system refused to rename
+// them (a claim or a move to .failed): one error for all of them, so a directory full of
+// stuck files doesn't make one error line per file.
+type stuckFiles struct {
+	count int
+	first error
+}
+
+func (s *stuckFiles) add(err error) {
+	if s.count == 0 {
+		s.first = err
+	}
+	s.count++
+}
+
+func (s *stuckFiles) err() error {
+	if s.count == 0 {
+		return nil
+	}
+	return fmt.Errorf("file replayer: %d file(s) could not be claimed or quarantined, first: %w", s.count, s.first)
 }
 
 // maxReplayLineSize is the longest JSONL line FileReplayer reads (1 MiB, newline included:
@@ -403,10 +430,10 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 	return nil
 }
 
-// recordFailure counts a failed attempt at a file toward maxFileRetries and logs it.
-func (fr *FileReplayer) recordFailure(name, msg string, err error) {
+// recordFailure counts a failed replay of a claimed file toward maxFileRetries and logs it.
+func (fr *FileReplayer) recordFailure(name string, err error) {
 	fr.fileRetries[name]++
-	fr.log.Warn(msg,
+	fr.log.Warn("file replayer: file replay failed",
 		"file", name,
 		"error", err,
 		"retry_count", fr.fileRetries[name])
