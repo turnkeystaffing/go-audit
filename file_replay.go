@@ -251,6 +251,7 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 	})
 
 	now := time.Now()
+	var claimErr error // files that couldn't be claimed this run
 	for _, f := range files {
 		// Active file guard: skip files modified within 60 seconds (G17)
 		if now.Sub(f.modTime) < 60*time.Second {
@@ -268,39 +269,41 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 		filePath := filepath.Join(fr.directory, f.name)
 		name := f.name
 
-		// Poison pill check: skip files that exceeded max retries
-		if fr.fileRetries[f.name] >= fr.maxFileRetries {
-			fr.log.Error("file replayer: file exceeded max retries, moving to .failed",
-				"file", f.name,
-				"retries", fr.fileRetries[f.name])
-			if err := fr.moveToFailed(filePath); err != nil {
-				// Still counted: the file is skipped on every run, so it doesn't block the
-				// files after it, and the move is tried again.
-				fr.log.Error("file replayer: failed to move file",
-					"file", f.name,
-					"error", err)
-				continue
-			}
-			delete(fr.fileRetries, f.name)
-			continue
-		}
-
+		// A file that can't be claimed (a rename refused by the file system: permissions,
+		// name length) is skipped for this run, not counted: the failure is the
+		// environment's, not the file's, and the writer reuses the unclaimed name. Its
+		// events stay on disk and the claim is tried again on the next run; the files
+		// after it are still replayed. The run returns an error, so the loop backs off.
 		if !isClaimedReplayFile(name) {
 			claimed := claimedReplayName(name)
 			if err := fr.claimFile(filePath, filepath.Join(fr.directory, claimed)); err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
 					continue // gone since the scan
 				}
-				// Counted like a failed replay, so a file that can't be claimed is quarantined
-				// after maxFileRetries and stops blocking the files after it.
-				fr.recordFailure(f.name, "file replayer: file claim failed", err)
-				return fmt.Errorf("file replayer: claim file: %w", err)
+				fr.log.Warn("file replayer: file claim failed",
+					"file", f.name,
+					"error", err)
+				claimErr = errors.Join(claimErr, fmt.Errorf("file replayer: claim file: %w", err))
+				continue
 			}
-			// The writer reuses the unclaimed name for its next file: that file starts with
-			// no failed attempts of this one.
-			delete(fr.fileRetries, f.name)
 			name = claimed
 			filePath = filepath.Join(fr.directory, claimed)
+		}
+
+		// Poison pill check: only claimed files are counted and quarantined. A claimed name
+		// is unique and the writer never writes to it.
+		if fr.fileRetries[name] >= fr.maxFileRetries {
+			fr.log.Error("file replayer: file exceeded max retries, moving to .failed",
+				"file", name,
+				"retries", fr.fileRetries[name])
+			if err := fr.moveToFailed(filePath); err != nil {
+				fr.log.Error("file replayer: failed to move file",
+					"file", name,
+					"error", err)
+				continue // still counted: skipped on later runs, the move is tried again
+			}
+			delete(fr.fileRetries, name)
+			continue
 		}
 
 		if err := fr.replayFile(ctx, filePath); err != nil {
@@ -312,7 +315,7 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 		delete(fr.fileRetries, name)
 	}
 
-	return nil
+	return claimErr
 }
 
 // maxReplayLineSize is the longest JSONL line FileReplayer reads (1 MiB, newline included:
@@ -455,8 +458,7 @@ func (fr *FileReplayer) moveToFailed(filePath string) error {
 	ext := filepath.Ext(base)
 	name := strings.TrimSuffix(base, ext)
 	dest := filepath.Join(failedDir, fmt.Sprintf("%s.%d%s", name, time.Now().UnixNano(), ext))
-	// Through the writer, like a claim: an unclaimed file can be the one it writes to.
-	return fr.claimFile(filePath, dest)
+	return os.Rename(filePath, dest) // a claimed file: the writer never writes to it
 }
 
 // Shutdown gracefully stops the FileReplayer, waiting for in-progress replay to complete.
