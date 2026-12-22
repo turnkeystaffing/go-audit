@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -79,7 +82,13 @@ func calcBackoff(base, max time.Duration, attempt int) time.Duration {
 }
 
 // FileReplayer is a background goroutine that reads JSONL files written by FileWriter
-// and replays them via HTTPWriter when the audit service recovers.
+// and replays them via HTTPWriter when the audit service recovers. Before reading a file it
+// claims it: it renames it to <name>.replay-<unix nanos>.jsonl, through the FileWriter when
+// one is wired (NewProducerRouter does), so the writer starts a new file for later events and
+// only the claimed file is removed after its events are sent (AIN-347 AC-26). A claimed file
+// left by a stopped replay is replayed under its claimed name on the next run. Only a file the
+// replayer can't read counts toward quarantine in .failed; no answer of the audit service does
+// (see replayFiles: file, local and path failures).
 // It does NOT implement AuditWriter — it is a lifecycle component with Start()/Shutdown().
 type FileReplayer struct {
 	httpWriter     *HTTPWriter
@@ -89,6 +98,7 @@ type FileReplayer struct {
 	maxBackoff     time.Duration
 	maxFileRetries int // default: 10 — poison pill prevention
 	log            *slog.Logger
+	writer         *FileWriter // the FileWriter writing to directory; claims go through it (nil: plain rename)
 
 	stopCh      chan struct{}
 	doneCh      chan struct{}
@@ -99,6 +109,11 @@ type FileReplayer struct {
 const defaultMaxFileRetries = 10
 
 // NewFileReplayer creates a new FileReplayer that replays buffered JSONL files via HTTPWriter.
+// A replayer built here claims files with a plain rename, and the FileWriter only notices at
+// its next batch: a batch being written at that moment can still land in a claimed file. When a
+// FileWriter writes to the same directory, build both through NewProducerRouter, which wires
+// the claim through the writer's lock. Use one directory per producer: replayers or writers of
+// other processes on the same directory are not coordinated.
 func NewFileReplayer(cfg FileReplayConfig, httpWriter *HTTPWriter, log *slog.Logger) (*FileReplayer, error) {
 	if log == nil {
 		panic("audit: logger is required")
@@ -200,15 +215,11 @@ func (fr *FileReplayer) runLoop(ctx context.Context) {
 func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 	entries, err := os.ReadDir(fr.directory)
 	if err != nil {
-		return fmt.Errorf("file replayer: read directory: %w", err)
+		return fmt.Errorf(replayerErrPrefix+"read directory: %w", err)
 	}
 
-	// Filter and sort JSONL files chronologically (oldest first by name)
-	type fileEntry struct {
-		name    string
-		modTime time.Time
-	}
-	var files []fileEntry
+	// Filter and sort JSONL files chronologically (oldest first, see replayOrderKey)
+	var files []string
 
 	for _, entry := range entries {
 		if entry.IsDir() {
@@ -218,70 +229,140 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 			continue
 		}
 
-		info, err := entry.Info()
-		if err != nil {
-			fr.log.Warn("file replayer: stat file failed",
-				"file", entry.Name(),
-				"error", err)
-			continue
-		}
-
-		files = append(files, fileEntry{
-			name:    entry.Name(),
-			modTime: info.ModTime(),
-		})
+		files = append(files, entry.Name())
 	}
 
-	// Sort by name (includes date, so oldest first)
+	// Oldest first: by name, which includes the date; for the same date, files claimed earlier
+	// (older events, left by a failed or stopped replay) before the unclaimed file.
 	sort.Slice(files, func(i, j int) bool {
-		return files[i].name < files[j].name
+		return replayOrderKey(files[i]) < replayOrderKey(files[j])
 	})
 
-	now := time.Now()
-	for _, f := range files {
-		// Active file guard: skip files modified within 60 seconds (G17)
-		if now.Sub(f.modTime) < 60*time.Second {
-			fr.log.Debug("file replayer: skipping active file",
-				"file", f.name,
-				"mod_time", f.modTime)
-			continue
-		}
-
+	var stuck stuckFiles // files this run couldn't replay and went past
+	for _, scanned := range files {
 		// Check context before processing each file
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return withStuck(ctx.Err(), stuck)
 		}
 
-		filePath := filepath.Join(fr.directory, f.name)
+		// A file that can't be claimed (its age can't be read, or the file system refuses the
+		// rename: permissions, name length) is skipped for this run, not counted: the failure is
+		// the environment's, not the file's, and the writer reuses the unclaimed name. Its
+		// events stay on disk and the claim is tried again on the next run; the files
+		// after it are still replayed. The run returns an error (one for all stuck files),
+		// so the loop backs off.
+		name, err := fr.takeFile(scanned)
+		switch {
+		case errors.Is(err, errActiveFile):
+			fr.log.Debug("file replayer: skipping active file", "file", scanned, "reason", err)
+			continue
+		case errors.Is(err, fs.ErrNotExist):
+			continue // gone since the scan
+		case err != nil:
+			fr.log.Warn("file replayer: file claim failed",
+				"file", scanned,
+				"error", err)
+			stuck.add(fmt.Errorf("claim file: %w", err))
+			continue
+		}
+		filePath := filepath.Join(fr.directory, name)
 
-		// Poison pill check: skip files that exceeded max retries
-		if fr.fileRetries[f.name] >= fr.maxFileRetries {
+		// Poison pill check: only claimed files are counted and quarantined, and only for
+		// failures of the file itself (see fileFailure). A claimed name is unique and the
+		// writer never writes to it.
+		if fr.fileRetries[name] >= fr.maxFileRetries {
 			fr.log.Error("file replayer: file exceeded max retries, moving to .failed",
-				"file", f.name,
-				"retries", fr.fileRetries[f.name])
+				"file", name,
+				"retries", fr.fileRetries[name])
 			if err := fr.moveToFailed(filePath); err != nil {
 				fr.log.Error("file replayer: failed to move file",
-					"file", f.name,
+					"file", name,
 					"error", err)
+				stuck.add(fmt.Errorf("quarantine file: %w", err))
+				continue // still counted: skipped on later runs, the move is tried again
 			}
-			delete(fr.fileRetries, f.name)
+			delete(fr.fileRetries, name)
 			continue
 		}
 
+		// Three outcomes (see fileFailure, localFailure): a file the replayer can't read is
+		// counted and the run goes on; a failure local to this file (open, remove) is skipped,
+		// not counted, and the run goes on; anything else is a failure of the path to the audit
+		// service: the run stops, so later files don't resend their batches into it. No answer of
+		// the audit service counts against a file: the service (get-native-platform's audit
+		// ingestion) refuses a batch as a whole only when it is malformed, empty, or over its
+		// max_batch_size or body limit. A body over the limit can come from one file's events: that
+		// file and all files after it then wait at the longest backoff until the limit or BatchSize
+		// is changed, and none is quarantined. A 202 can still reject single events, invalid ones
+		// and ones the service failed to process (retryable): HTTPWriter logs them, and they are
+		// not sent again.
 		if err := fr.replayFile(ctx, filePath); err != nil {
-			fr.fileRetries[f.name]++
-			fr.log.Warn("file replayer: file replay failed",
-				"file", f.name,
-				"error", err,
-				"retry_count", fr.fileRetries[f.name])
-			return err
+			switch {
+			case isFileFailure(err):
+				fr.fileRetries[name]++
+				fr.logReplayFailure(name, err, true)
+				stuck.add(err)
+				continue
+			case isLocalFailure(err):
+				fr.logReplayFailure(name, err, false)
+				stuck.add(err)
+				continue
+			}
+			fr.logReplayFailure(name, err, false)
+			return withStuck(err, stuck)
 		}
 
 		// Successful replay — clear retry counter
-		delete(fr.fileRetries, f.name)
+		delete(fr.fileRetries, name)
 	}
 
-	return nil
+	return stuck.err()
+}
+
+// stuckFiles sums up the files a run couldn't replay and went past: a claim or quarantine the
+// file system refused, a file failure (counted), or a local failure. One error for all of
+// them, so a directory full of stuck files doesn't make one error line per file.
+type stuckFiles struct {
+	count int
+	first error
+}
+
+func (s *stuckFiles) add(err error) {
+	if s.count == 0 {
+		s.first = err
+	}
+	s.count++
+}
+
+func (s *stuckFiles) err() error {
+	if s.count == 0 {
+		return nil
+	}
+	return &stuckError{count: s.count, first: s.first}
+}
+
+// replayerErrPrefix starts the errors a replay run returns, except for a canceled context.
+const replayerErrPrefix = "file replayer: "
+
+// stuckError names the first cause once, without its own replayerErrPrefix.
+type stuckError struct {
+	count int
+	first error
+}
+
+func (e *stuckError) Error() string {
+	return fmt.Sprintf(replayerErrPrefix+"%d file(s) could not be replayed this run, first: %s",
+		e.count, strings.TrimPrefix(e.first.Error(), replayerErrPrefix))
+}
+
+func (e *stuckError) Unwrap() error { return e.first }
+
+// withStuck returns err, with the summary of the files the run went past when there are any.
+func withStuck(err error, stuck stuckFiles) error {
+	if stuckErr := stuck.err(); stuckErr != nil {
+		return fmt.Errorf("%w; %w", err, stuckErr)
+	}
+	return err
 }
 
 // maxReplayLineSize is the longest JSONL line FileReplayer reads (1 MiB, newline included:
@@ -293,7 +374,7 @@ const maxReplayLineSize = 1 << 20
 func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 	f, err := os.Open(filePath)
 	if err != nil {
-		return fmt.Errorf("file replayer: open file: %w", err)
+		return &localFailure{err: fmt.Errorf(replayerErrPrefix+"open file: %w", err)}
 	}
 	defer f.Close()
 
@@ -331,7 +412,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 				return ctx.Err()
 			}
 			if err := fr.httpWriter.WriteBatch(ctx, batch); err != nil {
-				return fmt.Errorf("file replayer: write batch: %w", err)
+				return writeBatchError(err)
 			}
 			fr.log.Debug("file replayer: batch replayed",
 				"file", filepath.Base(filePath),
@@ -341,7 +422,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 	}
 
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("file replayer: scan file: %w", err)
+		return &fileFailure{err: fmt.Errorf(replayerErrPrefix+"scan file: %w", err)} // e.g. a line over maxReplayLineSize
 	}
 
 	// Send remaining events
@@ -350,7 +431,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 			return ctx.Err()
 		}
 		if err := fr.httpWriter.WriteBatch(ctx, batch); err != nil {
-			return fmt.Errorf("file replayer: write batch: %w", err)
+			return writeBatchError(err)
 		}
 		fr.log.Debug("file replayer: final batch replayed",
 			"file", filepath.Base(filePath),
@@ -359,7 +440,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 
 	// All events sent — delete file
 	if err := os.Remove(filePath); err != nil {
-		return fmt.Errorf("file replayer: remove file: %w", err)
+		return &localFailure{err: fmt.Errorf(replayerErrPrefix+"remove file: %w", err)}
 	}
 
 	fr.log.Info("file replayer: file replayed and deleted",
@@ -369,6 +450,125 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 	return nil
 }
 
+// logReplayFailure logs a failed replay; counted says whether it counts toward
+// maxFileRetries (with the file's count so far).
+func (fr *FileReplayer) logReplayFailure(name string, err error, counted bool) {
+	attrs := []any{"file", name, "error", err, "counted", counted}
+	if counted {
+		attrs = append(attrs, "retry_count", fr.fileRetries[name])
+	}
+	fr.log.Warn("file replayer: file replay failed", attrs...)
+}
+
+// fileFailure marks a replay error caused by the file itself: the replayer can't scan it (e.g.
+// a line over maxReplayLineSize). Only these count toward maxFileRetries and quarantine.
+type fileFailure struct{ err error }
+
+func (e *fileFailure) Error() string { return e.err.Error() }
+func (e *fileFailure) Unwrap() error { return e.err }
+
+func isFileFailure(err error) bool {
+	var ff *fileFailure
+	return errors.As(err, &ff)
+}
+
+// localFailure marks a replay error local to one file that doesn't say anything about its
+// events: it can't be opened, or can't be removed after its events were sent. Not counted; the
+// file is skipped for the run (a file that can't be removed is sent again next run).
+type localFailure struct{ err error }
+
+func (e *localFailure) Error() string { return e.err.Error() }
+func (e *localFailure) Unwrap() error { return e.err }
+
+func isLocalFailure(err error) bool {
+	var lf *localFailure
+	return errors.As(err, &lf)
+}
+
+// writeBatchError wraps a WriteBatch error. It is never a file failure (see replayFiles). A 400
+// or 413 most likely means the batch is over the audit service's max_batch_size or a body
+// limit: the replayer chose the batch size, so the error names it.
+func writeBatchError(err error) error {
+	var se *statusError
+	if errors.As(err, &se) && (se.code == http.StatusBadRequest || se.code == http.StatusRequestEntityTooLarge) {
+		return fmt.Errorf(replayerErrPrefix+"write batch (check FileReplayConfig.BatchSize against the audit service's max_batch_size and body limit): %w", err)
+	}
+	return fmt.Errorf(replayerErrPrefix+"write batch: %w", err)
+}
+
+// claimedReplayMarker marks a file name the replayer has claimed (see FileReplayer).
+const claimedReplayMarker = ".replay-"
+
+func isClaimedReplayFile(name string) bool {
+	return strings.Contains(name, claimedReplayMarker)
+}
+
+// replayOrderKey sorts a file by its unclaimed stem, then claimed files (by claim time) before
+// the unclaimed one: "\x00" sorts before the "\x01" of an unclaimed file.
+func replayOrderKey(name string) string {
+	stem := strings.TrimSuffix(name, ".jsonl")
+	if i := strings.Index(stem, claimedReplayMarker); i >= 0 {
+		return stem[:i] + "\x00" + stem[i+len(claimedReplayMarker):] // claim times have 19 digits until 2286
+	}
+	return stem + "\x01"
+}
+
+// claimedReplayName is the name a file is claimed under: audit-2026-01-01.jsonl becomes
+// audit-2026-01-01.replay-<unix nanos>.jsonl, still a .jsonl file the next scan picks up.
+func claimedReplayName(name string) string {
+	return fmt.Sprintf("%s%s%d.jsonl", strings.TrimSuffix(name, ".jsonl"), claimedReplayMarker, time.Now().UnixNano())
+}
+
+// activeFileAge is how long a file must be unmodified before it is replayed (G17): the writer,
+// or someone copying a file back into the directory, may still be writing to a younger one.
+const activeFileAge = 60 * time.Second
+
+// errActiveFile says a file was modified within activeFileAge, or is dated in the future (the
+// clock was ahead): then it waits until the clock catches up.
+var errActiveFile = errors.New("file is active")
+
+// checkIdle returns errActiveFile when path was modified less than minAge ago.
+func checkIdle(path string, minAge time.Duration) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if time.Since(info.ModTime()) < minAge {
+		return fmt.Errorf("%w: modified %s", errActiveFile, info.ModTime().Format(time.RFC3339))
+	}
+	return nil
+}
+
+// claimIdleFile renames path to dest when it is idle (checkIdle).
+func claimIdleFile(path, dest string, minAge time.Duration) error {
+	if err := checkIdle(path, minAge); err != nil {
+		return err
+	}
+	return os.Rename(path, dest)
+}
+
+// takeFile claims a file found by the scan and returns its claimed name (its own name when it
+// was claimed before). The file's age is read at the claim, under the writer's lock, not at the
+// scan: the writer may have written to it again while the run replayed the files before it. So a
+// claimed file is activeFileAge old, and one left by a crash isn't skipped as active on the next
+// run (AIN-347 AC-26).
+func (fr *FileReplayer) takeFile(name string) (string, error) {
+	path := filepath.Join(fr.directory, name)
+	if isClaimedReplayFile(name) {
+		return name, checkIdle(path, activeFileAge)
+	}
+	claimed := claimedReplayName(name)
+	return claimed, fr.claimFile(path, filepath.Join(fr.directory, claimed))
+}
+
+// claimFile claims path as dest, through the FileWriter when one is wired.
+func (fr *FileReplayer) claimFile(path, dest string) error {
+	if fr.writer != nil {
+		return fr.writer.claimFile(path, dest, activeFileAge)
+	}
+	return claimIdleFile(path, dest, activeFileAge)
+}
+
 // moveToFailed moves a file to a .failed subdirectory for poison pill quarantine.
 // Note: MkdirAll uses 0700 for new directories. If .failed/ already exists with
 // different permissions, MkdirAll succeeds without changing them. This is acceptable
@@ -376,7 +576,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 func (fr *FileReplayer) moveToFailed(filePath string) error {
 	failedDir := filepath.Join(fr.directory, ".failed")
 	if err := os.MkdirAll(failedDir, 0700); err != nil {
-		return fmt.Errorf("file replayer: create .failed directory: %w", err)
+		return fmt.Errorf("create .failed directory: %w", err)
 	}
 
 	// Append timestamp to avoid overwriting a previously-failed file with the same name
@@ -384,7 +584,7 @@ func (fr *FileReplayer) moveToFailed(filePath string) error {
 	ext := filepath.Ext(base)
 	name := strings.TrimSuffix(base, ext)
 	dest := filepath.Join(failedDir, fmt.Sprintf("%s.%d%s", name, time.Now().UnixNano(), ext))
-	return os.Rename(filePath, dest)
+	return os.Rename(filePath, dest) // a claimed file: the writer never writes to it
 }
 
 // Shutdown gracefully stops the FileReplayer, waiting for in-progress replay to complete.

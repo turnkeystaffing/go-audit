@@ -30,17 +30,50 @@ type testAuditServer struct {
 	healthy        atomic.Bool
 	receivedEvents []httpEventDTO
 	batchCalls     atomic.Int32
+	healthProbes   atomic.Int32 // GET requests to the health path
+	otherRequests  atomic.Int32 // requests to any path it doesn't serve (answered 404)
 	mu             sync.Mutex
 	batchHandler   func(w http.ResponseWriter, r *http.Request) // override for error injection
 }
 
 func newTestAuditServer(t *testing.T) *testAuditServer {
 	t.Helper()
+	return newTestAuditServerAt(t, "/health/live")
+}
+
+// writePoisonJSONL writes a file the replayer can't read: one line over maxReplayLineSize. That
+// is the only failure counted against a file (no HTTP answer is, see FileReplayer).
+func writePoisonJSONL(t *testing.T, dir, name string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("x", maxReplayLineSize+1)+"\n"), 0o600))
+}
+
+// rejectBatch answers with the audit service's JSON error (its SendError), as it does for a
+// batch over its max_batch_size. The replayer ignores the body: it is a path failure.
+func rejectBatch(w http.ResponseWriter, status int) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"rejected by the test"}`))
+}
+
+// newTestAuditServerAt serves its liveness probe at healthPath only (GET; other methods get
+// 405, other paths 404).
+func newTestAuditServerAt(t *testing.T, healthPath string) *testAuditServer {
+	t.Helper()
 	s := &testAuditServer{}
 	s.healthy.Store(true)
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/health/liveness", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		s.otherRequests.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc(healthPath, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		s.healthProbes.Add(1)
 		if s.healthy.Load() {
 			w.WriteHeader(http.StatusOK)
 		} else {
@@ -704,32 +737,39 @@ func TestFileReplayer_ReplayFiles_SkipsActiveFile(t *testing.T) {
 
 // --- Poison pill test ---
 
+// retriesOf is the retry count of the file with this stem: the replayer counts retries under
+// the name it claimed the file as (stem.replay-<nanos>.jsonl, AIN-347 AC-26).
+func retriesOf(fr *FileReplayer, stem string) int {
+	total := 0
+	for name, n := range fr.fileRetries {
+		if name == stem+".jsonl" || strings.HasPrefix(name, stem+claimedReplayMarker) {
+			total += n
+		}
+	}
+	return total
+}
+
 func TestFileReplayer_ReplayFiles_PoisonPillMovesToFailed(t *testing.T) {
 	srv := newTestAuditServer(t)
-	// Always fail
-	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}
-
 	hw := newTestHTTPWriter(t, srv.server.URL)
 	dir := t.TempDir()
 	fr := newTestFileReplayer(t, dir, hw)
 	fr.maxFileRetries = 2 // Low threshold for test
 
-	event := makeTestFinalEvent()
-	writeTestJSONL(t, dir, "audit-poison.jsonl", []FinalAuditEvent{event})
+	// A file the replayer can't read: a failure of the file, so it counts toward quarantine
+	writePoisonJSONL(t, dir, "audit-poison.jsonl")
 	oldTime := time.Now().Add(-2 * time.Minute)
 	require.NoError(t, os.Chtimes(filepath.Join(dir, "audit-poison.jsonl"), oldTime, oldTime))
 
 	// Attempt 1 — should fail
 	err := fr.replayFiles(context.Background())
 	assert.Error(t, err)
-	assert.Equal(t, 1, fr.fileRetries["audit-poison.jsonl"])
+	assert.Equal(t, 1, retriesOf(fr, "audit-poison"))
 
 	// Attempt 2 — should fail
 	err = fr.replayFiles(context.Background())
 	assert.Error(t, err)
-	assert.Equal(t, 2, fr.fileRetries["audit-poison.jsonl"])
+	assert.Equal(t, 2, retriesOf(fr, "audit-poison"))
 
 	// Attempt 3 — exceeds max, should move to .failed
 	err = fr.replayFiles(context.Background())
@@ -740,9 +780,8 @@ func TestFileReplayer_ReplayFiles_PoisonPillMovesToFailed(t *testing.T) {
 	require.NoError(t, err, ".failed directory should exist")
 	assert.Equal(t, 1, len(failedEntries), "exactly one file should be in .failed directory")
 
-	// Original file should be gone
-	_, statErr := os.Stat(filepath.Join(dir, "audit-poison.jsonl"))
-	assert.True(t, os.IsNotExist(statErr), "original file should be removed")
+	// No file is left to replay, under its own or its claimed name
+	assert.Empty(t, jsonlFiles(t, dir), "the file was moved to .failed")
 }
 
 // --- Serialization round-trip test (Task 3.21) ---
@@ -1024,8 +1063,7 @@ func TestFileReplayer_PoisonPillContinuesProcessingSubsequentFiles(t *testing.T)
 				return
 			}
 		}
-		// Poison file — always 500
-		w.WriteHeader(http.StatusInternalServerError)
+		w.WriteHeader(http.StatusInternalServerError) // not reached: the poison file is never sent
 	}
 
 	hw := newTestHTTPWriter(t, srv.server.URL)
@@ -1033,10 +1071,8 @@ func TestFileReplayer_PoisonPillContinuesProcessingSubsequentFiles(t *testing.T)
 	fr := newTestFileReplayer(t, dir, hw)
 	fr.maxFileRetries = 1 // Fail after 1 retry for quick quarantine
 
-	// Poison file (first alphabetically)
-	poisonEvent := makeTestFinalEvent()
-	poisonEvent.ContextData["poison"] = true
-	writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{poisonEvent})
+	// Poison file (first alphabetically): unreadable, never sent
+	writePoisonJSONL(t, dir, "audit-2026-01-01.jsonl")
 
 	// Good file (second alphabetically)
 	goodEvent := makeTestFinalEvent()
@@ -1047,16 +1083,16 @@ func TestFileReplayer_PoisonPillContinuesProcessingSubsequentFiles(t *testing.T)
 	require.NoError(t, os.Chtimes(filepath.Join(dir, "audit-2026-01-01.jsonl"), oldTime, oldTime))
 	require.NoError(t, os.Chtimes(filepath.Join(dir, "audit-2026-01-02.jsonl"), oldTime, oldTime))
 
-	// Attempt 1 — poison file fails, error returned (second file not reached)
+	// Attempt 1 — poison file can't be read and is counted; the run goes on to the good file
 	err := fr.replayFiles(context.Background())
-	assert.Error(t, err)
-	assert.Equal(t, 1, fr.fileRetries["audit-2026-01-01.jsonl"])
+	assert.Error(t, err, "the run reports the unreadable file")
+	assert.Equal(t, 1, retriesOf(fr, "audit-2026-01-01"))
 
-	// Attempt 2 — poison file exceeds max retries, moved to .failed; good file then processed
+	// Attempt 2 — poison file exceeds max retries, moved to .failed
 	err = fr.replayFiles(context.Background())
 	assert.NoError(t, err, "should succeed after quarantining poison file")
 
-	// Good file should be replayed
+	// Good file should have been replayed in attempt 1
 	received := srv.getReceivedEvents()
 	require.Equal(t, 1, len(received), "good file events should be received")
 	_, hasGood := received[0].Metadata["good"]

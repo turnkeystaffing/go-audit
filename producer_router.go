@@ -116,6 +116,9 @@ func NewProducerRouter(cfg ProducerRouterConfig, log *slog.Logger) (*ProducerRou
 	if err != nil {
 		return nil, fmt.Errorf("producer router: file replayer: %w", err)
 	}
+	// The replayer claims files through the file writer, so it never removes the file the
+	// writer still writes to (AIN-347 AC-26).
+	replayer.writer = fileWriter
 
 	return &ProducerRouter{
 		Router:   router,

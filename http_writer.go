@@ -162,13 +162,18 @@ func finalEventToDTO(event FinalAuditEvent, serviceName string) httpEventDTO {
 	return dto
 }
 
+// healthPath is the audit service's liveness probe (GET, 200 when up). It was renamed from
+// /health/liveness in get-native-platform fd52485 (2026-03-13); checking the old path made
+// every health check fail, so the FileReplayer never replayed buffered files (AIN-347 AC-28).
+const healthPath = "/health/live"
+
 // HTTPWriter implements AuditWriter for delivering audit events to the audit service via HTTP.
 // This is the primary delivery channel on the producer side. WriteBatch returns errors on failure
 // so the AuditRouter can apply its dispatch strategy (chain fallback or fan-out).
 type HTTPWriter struct {
 	client         *http.Client
 	batchURL       string // pre-computed: baseURL + "/api/v1/events/batch"
-	healthURL      string // pre-computed: baseURL + "/health/liveness"
+	healthURL      string // pre-computed: baseURL + healthPath
 	serviceName    string
 	tokenProvider  authclient.TokenProvider
 	maxRetries     int
@@ -220,7 +225,7 @@ func NewHTTPWriter(cfg HTTPWriterConfig, tokenProvider authclient.TokenProvider,
 	return &HTTPWriter{
 		client:         client,
 		batchURL:       baseURL + "/api/v1/events/batch",
-		healthURL:      baseURL + "/health/liveness",
+		healthURL:      baseURL + healthPath,
 		serviceName:    cfg.ServiceName,
 		tokenProvider:  tokenProvider,
 		maxRetries:     cfg.MaxRetries,
@@ -336,7 +341,7 @@ func (w *HTTPWriter) doRequest(ctx context.Context, body []byte, token string, e
 	}
 
 	// Non-2xx responses
-	statusErr := fmt.Errorf("http writer: delivery failed with status %d", resp.StatusCode)
+	statusErr := &statusError{code: resp.StatusCode}
 
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests:
@@ -448,6 +453,15 @@ func (w *HTTPWriter) invalidateHealthCache() {
 // Name returns the unique identifier for this writer.
 func (w *HTTPWriter) Name() string {
 	return "http"
+}
+
+// statusError is any answer from the batch endpoint other than 202, with its status code.
+type statusError struct {
+	code int
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("http writer: delivery failed with status %d", e.code)
 }
 
 // retryableError wraps an error that indicates a transient failure eligible for retry.
