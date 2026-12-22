@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -284,15 +285,16 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 				fr.log.Warn("file replayer: file claim failed",
 					"file", f.name,
 					"error", err)
-				stuck.add(fmt.Errorf("file replayer: claim file: %w", err))
+				stuck.add(fmt.Errorf("claim file: %w", err))
 				continue
 			}
 			name = claimed
 			filePath = filepath.Join(fr.directory, claimed)
 		}
 
-		// Poison pill check: only claimed files are counted and quarantined. A claimed name
-		// is unique and the writer never writes to it.
+		// Poison pill check: only claimed files are counted and quarantined, and only for
+		// failures of the file itself (see fileFailure). A claimed name is unique and the
+		// writer never writes to it.
 		if fr.fileRetries[name] >= fr.maxFileRetries {
 			fr.log.Error("file replayer: file exceeded max retries, moving to .failed",
 				"file", name,
@@ -301,7 +303,7 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 				fr.log.Error("file replayer: failed to move file",
 					"file", name,
 					"error", err)
-				stuck.add(err)
+				stuck.add(fmt.Errorf("quarantine file: %w", err))
 				continue // still counted: skipped on later runs, the move is tried again
 			}
 			delete(fr.fileRetries, name)
@@ -309,7 +311,14 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 		}
 
 		if err := fr.replayFile(ctx, filePath); err != nil {
-			fr.recordFailure(name, err)
+			if isFileFailure(err) {
+				fr.recordFailure(name, err)
+			} else {
+				fr.log.Warn("file replayer: file replay failed",
+					"file", name,
+					"error", err,
+					"counted", false)
+			}
 			if stuckErr := stuck.err(); stuckErr != nil {
 				return fmt.Errorf("%w; %w", err, stuckErr)
 			}
@@ -324,8 +333,8 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 }
 
 // stuckFiles sums up the files a run skipped because the file system refused to rename
-// them (a claim or a move to .failed): one error for all of them, so a directory full of
-// stuck files doesn't make one error line per file.
+// them, or to create .failed for them (a claim or a move to .failed): one error for all of
+// them, so a directory full of stuck files doesn't make one error line per file.
 type stuckFiles struct {
 	count int
 	first error
@@ -392,7 +401,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 				return ctx.Err()
 			}
 			if err := fr.httpWriter.WriteBatch(ctx, batch); err != nil {
-				return fmt.Errorf("file replayer: write batch: %w", err)
+				return writeBatchError(err)
 			}
 			fr.log.Debug("file replayer: batch replayed",
 				"file", filepath.Base(filePath),
@@ -402,7 +411,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 	}
 
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("file replayer: scan file: %w", err)
+		return &fileFailure{err: fmt.Errorf("file replayer: scan file: %w", err)} // e.g. a line over maxReplayLineSize
 	}
 
 	// Send remaining events
@@ -411,7 +420,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 			return ctx.Err()
 		}
 		if err := fr.httpWriter.WriteBatch(ctx, batch); err != nil {
-			return fmt.Errorf("file replayer: write batch: %w", err)
+			return writeBatchError(err)
 		}
 		fr.log.Debug("file replayer: final batch replayed",
 			"file", filepath.Base(filePath),
@@ -436,7 +445,45 @@ func (fr *FileReplayer) recordFailure(name string, err error) {
 	fr.log.Warn("file replayer: file replay failed",
 		"file", name,
 		"error", err,
+		"counted", true,
 		"retry_count", fr.fileRetries[name])
+}
+
+// fileFailure marks a replay error caused by the file itself: the replayer can't read it, or
+// the audit service rejects its batch as invalid. Only these count toward maxFileRetries and
+// quarantine; anything else (network, token, auth, rate limits, 5xx, a canceled context, a
+// failed remove) is the environment's, so the file is kept and replayed once it recovers.
+type fileFailure struct{ err error }
+
+func (e *fileFailure) Error() string { return e.err.Error() }
+func (e *fileFailure) Unwrap() error { return e.err }
+
+func isFileFailure(err error) bool {
+	var ff *fileFailure
+	return errors.As(err, &ff)
+}
+
+// batchRejected reports whether a WriteBatch error is the audit service rejecting the batch
+// as invalid: a 4xx other than 401 and 403 (credentials), 408 (timeout) and 429 (rate limit).
+func batchRejected(err error) bool {
+	var se *statusError
+	if !errors.As(err, &se) || se.code < 400 || se.code >= 500 {
+		return false
+	}
+	switch se.code {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return false
+	}
+	return true
+}
+
+// writeBatchError wraps a WriteBatch error, marking a rejected batch as a file failure.
+func writeBatchError(err error) error {
+	err = fmt.Errorf("file replayer: write batch: %w", err)
+	if batchRejected(err) {
+		return &fileFailure{err: err}
+	}
+	return err
 }
 
 // claimedReplayMarker marks a file name the replayer has claimed (see FileReplayer).
@@ -477,7 +524,7 @@ func (fr *FileReplayer) claimFile(path, dest string) error {
 func (fr *FileReplayer) moveToFailed(filePath string) error {
 	failedDir := filepath.Join(fr.directory, ".failed")
 	if err := os.MkdirAll(failedDir, 0700); err != nil {
-		return fmt.Errorf("file replayer: create .failed directory: %w", err)
+		return fmt.Errorf("create .failed directory: %w", err)
 	}
 
 	// Append timestamp to avoid overwriting a previously-failed file with the same name

@@ -4,14 +4,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -138,7 +137,10 @@ func TestFileReplay_EventWrittenDuringReplay_NotRemovedUnsent(t *testing.T) {
 	var received []string
 	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) {
 		var req httpBatchRequest
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		for _, e := range req.Events {
 			received = append(received, e.EventID)
 		}
@@ -167,7 +169,7 @@ func TestFileReplay_ClaimedFileLeftByStoppedReplay_ReplayedNextRun(t *testing.T)
 	ageFile(t, filepath.Join(dir, "audit-2026-01-01.replay-1700000000000000000.jsonl"))
 
 	// A run that fails again keeps the file under the same claimed name.
-	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) }
+	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadRequest) }
 	require.Error(t, fr.replayFiles(context.Background()))
 	require.Equal(t, []string{"audit-2026-01-01.replay-1700000000000000000.jsonl"}, jsonlFiles(t, dir), "not claimed again")
 	assert.Equal(t, 1, fr.fileRetries["audit-2026-01-01.replay-1700000000000000000.jsonl"])
@@ -189,7 +191,7 @@ func TestFileReplay_FailedReplay_KeepsClaimedFileForRetry(t *testing.T) {
 	writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{event})
 	ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
 
-	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) }
+	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadRequest) }
 	require.Error(t, fr.replayFiles(context.Background()))
 	files := jsonlFiles(t, dir)
 	require.Len(t, files, 1)
@@ -236,7 +238,10 @@ func TestFileReplay_WiredClaim_ClosesTheWritersFileBeforeReading(t *testing.T) {
 		openDuringReplay = fw.currentFile != nil
 		fw.mu.Unlock()
 		var req httpBatchRequest
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
 		_ = json.NewEncoder(w).Encode(httpIngestionResponse{Accepted: len(req.Events)})
@@ -391,7 +396,7 @@ func TestFileReplay_ClaimedFileFailingReplay_QuarantinedAfterRetryLimit(t *testi
 	srv := newTestAuditServer(t)
 	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
 	fr.maxFileRetries = 1
-	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) }
+	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadRequest) }
 
 	writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{makeTestFinalEvent()})
 	ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
@@ -418,7 +423,7 @@ func TestFileReplay_QuarantineMoveFails_StaysCountedAndSkipped(t *testing.T) {
 	stuck := strings.Repeat("a", 215) + ".replay-1700000000000000000.jsonl"
 	writeTestJSONL(t, dir, stuck, []FinalAuditEvent{makeTestFinalEvent()})
 	ageFile(t, filepath.Join(dir, stuck))
-	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) }
+	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadRequest) }
 	require.Error(t, fr.replayFiles(context.Background()))
 	require.Equal(t, 1, fr.fileRetries[stuck])
 	srv.batchHandler = nil
@@ -442,7 +447,7 @@ func TestFileReplay_ReplayFailureAfterFailedClaim_ReportsBoth(t *testing.T) {
 	dir := t.TempDir()
 	srv := newTestAuditServer(t)
 	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
-	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) }
+	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadRequest) }
 
 	stuck := strings.Repeat("a", 240) + ".jsonl"
 	writeTestJSONL(t, dir, stuck, []FinalAuditEvent{makeTestFinalEvent()})
@@ -472,47 +477,6 @@ func TestReplayOrderKey(t *testing.T) {
 // AIN-347 AC-28: the audit service serves its liveness probe at GET /health/live (renamed
 // from /health/liveness in get-native-platform fd52485); go-audit must check that path.
 
-// probeServer answers 200 only at path and 404 everywhere else; batches are accepted and
-// their event ids recorded.
-func probeServer(t *testing.T, path string) (*httptest.Server, func() []string) {
-	t.Helper()
-	var mu sync.Mutex
-	var ids []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case path:
-			w.WriteHeader(http.StatusOK)
-		case "/api/v1/events/batch":
-			var req httpBatchRequest
-			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
-			mu.Lock()
-			for _, e := range req.Events {
-				ids = append(ids, e.EventID)
-			}
-			mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusAccepted)
-			_ = json.NewEncoder(w).Encode(httpIngestionResponse{Accepted: len(req.Events)})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(srv.Close)
-	return srv, func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]string(nil), ids...)
-	}
-}
-
-func TestHTTPWriter_Health_ChecksHealthLive(t *testing.T) {
-	live, _ := probeServer(t, "/health/live")
-	require.NoError(t, newTestHTTPWriter(t, live.URL).Health(context.Background()), "the audit service's liveness path")
-
-	legacy, _ := probeServer(t, "/health/liveness")
-	require.Error(t, newTestHTTPWriter(t, legacy.URL).Health(context.Background()), "the removed path alone is not healthy")
-}
-
 func TestFileReplay_AuditServiceServingHealthLive_BufferedFileReplayed(t *testing.T) {
 	for name, tc := range map[string]struct {
 		path     string
@@ -523,8 +487,9 @@ func TestFileReplay_AuditServiceServingHealthLive_BufferedFileReplayed(t *testin
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			srv, received := probeServer(t, tc.path)
-			fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.URL))
+			srv := newTestAuditServerAt(t, tc.path)
+			received := func() []string { return receivedIDs(srv) }
+			fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
 			event := makeTestFinalEvent()
 			writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{event})
 			ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
@@ -536,9 +501,112 @@ func TestFileReplay_AuditServiceServingHealthLive_BufferedFileReplayed(t *testin
 				assert.Equal(t, []string{event.ID.String()}, received())
 				return
 			}
-			time.Sleep(200 * time.Millisecond) // many check intervals (1 ms) and backoffs (≤ 5 ms)
+			// The writer probes /health/live, which this server doesn't serve: wait until the
+			// replayer has checked health several times, then stop it before asserting.
+			// Health caches its result for 30 s, so one probe decides every check in this test.
+			require.Eventually(t, func() bool { return srv.otherRequests.Load() >= 1 }, 2*time.Second, time.Millisecond,
+				"the replayer probed the path it checks (404 here)")
+			time.Sleep(20 * time.Millisecond) // many check intervals (1 ms) on the cached unhealthy result
+			require.NoError(t, fr.Shutdown(context.Background()))
+			assert.Zero(t, srv.healthProbes.Load(), "and never the removed path")
 			assert.Empty(t, received(), "an unhealthy check replays nothing")
 			assert.Equal(t, []string{"audit-2026-01-01.jsonl"}, jsonlFiles(t, dir))
+		})
+	}
+}
+
+// Replay failures that aren't about the file (the batch path down, auth, rate limits, a token
+// the producer can't get) are not counted: the file is never quarantined for them, and it is
+// replayed once the batch path works again (AIN-347, after self-review round 5).
+func TestFileReplay_EnvironmentFailures_NotCountedThenReplayed(t *testing.T) {
+	statuses := map[string]int{
+		"401": http.StatusUnauthorized, "403": http.StatusForbidden, "408": http.StatusRequestTimeout,
+		"429": http.StatusTooManyRequests, "500": http.StatusInternalServerError, "503": http.StatusServiceUnavailable,
+	}
+	for name, status := range statuses {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			srv := newTestAuditServer(t)
+			fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+			fr.maxFileRetries = 1
+			event := makeTestFinalEvent()
+			writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{event})
+			ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
+
+			srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }
+			for range 3 { // past maxFileRetries
+				require.Error(t, fr.replayFiles(context.Background()))
+			}
+			assert.Empty(t, fr.fileRetries, "not counted")
+			assert.NoDirExists(t, filepath.Join(dir, ".failed"))
+
+			srv.batchHandler = nil
+			require.NoError(t, fr.replayFiles(context.Background()))
+			assert.Equal(t, []string{event.ID.String()}, receivedIDs(srv), "replayed once the batch path works")
+			assert.Empty(t, jsonlFiles(t, dir))
+		})
+	}
+}
+
+type failingTokenProvider struct{}
+
+func (failingTokenProvider) Token(context.Context) (string, error) {
+	return "", errors.New("token endpoint unreachable")
+}
+
+func TestFileReplay_TokenError_NotCounted(t *testing.T) {
+	dir := t.TempDir()
+	srv := newTestAuditServer(t)
+	hw, err := NewHTTPWriter(HTTPWriterConfig{BaseURL: srv.server.URL, ServiceName: "test-service", Timeout: 5 * time.Second},
+		failingTokenProvider{}, replayTestLogger())
+	require.NoError(t, err)
+	fr := newTestFileReplayer(t, dir, hw)
+	fr.maxFileRetries = 1
+	writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{makeTestFinalEvent()})
+	ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
+
+	for range 3 {
+		require.Error(t, fr.replayFiles(context.Background()))
+	}
+	assert.Empty(t, fr.fileRetries)
+	assert.NoDirExists(t, filepath.Join(dir, ".failed"))
+	assert.Len(t, jsonlFiles(t, dir), 1, "kept for a later replay")
+}
+
+// Failures of the file itself count and quarantine it after maxFileRetries: a batch the audit
+// service rejects as invalid, or a line the replayer can't read.
+func TestFileReplay_FileFailures_CountedAndQuarantined(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status   int  // batch response; 0: accept
+		longLine bool // a line over maxReplayLineSize
+	}{
+		"batch rejected 400": {status: http.StatusBadRequest},
+		"batch rejected 413": {status: http.StatusRequestEntityTooLarge},
+		"batch rejected 422": {status: http.StatusUnprocessableEntity},
+		"line over 1 MiB":    {longLine: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			srv := newTestAuditServer(t)
+			fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+			fr.maxFileRetries = 1
+			path := filepath.Join(dir, "audit-2026-01-01.jsonl")
+			if tc.longLine {
+				require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("x", maxReplayLineSize+1)+"\n"), 0o600))
+			} else {
+				writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{makeTestFinalEvent()})
+				status := tc.status
+				srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }
+			}
+			ageFile(t, path)
+
+			require.Error(t, fr.replayFiles(context.Background()))
+			require.Len(t, fr.fileRetries, 1, "counted")
+			require.NoError(t, fr.replayFiles(context.Background()))
+			failed, err := os.ReadDir(filepath.Join(dir, ".failed"))
+			require.NoError(t, err)
+			assert.Len(t, failed, 1, "quarantined")
+			assert.Empty(t, jsonlFiles(t, dir))
 		})
 	}
 }

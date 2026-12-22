@@ -981,3 +981,15 @@ func TestHTTPWriterConfig_Validate_RejectsServiceNamesTheAuditServiceRejects(t *
 		})
 	}
 }
+
+// AIN-347 AC-28: the audit service serves its liveness probe at GET /health/live (renamed
+// from /health/liveness in get-native-platform fd52485); go-audit checks that path.
+func TestHTTPWriter_Health_ChecksHealthLive(t *testing.T) {
+	live := newTestAuditServerAt(t, "/health/live")
+	require.NoError(t, newTestHTTPWriter(t, live.server.URL).Health(context.Background()), "the audit service's liveness path")
+	assert.Equal(t, int32(1), live.healthProbes.Load(), "one GET to /health/live")
+
+	legacy := newTestAuditServerAt(t, "/health/liveness")
+	require.Error(t, newTestHTTPWriter(t, legacy.server.URL).Health(context.Background()), "the removed path alone is not healthy")
+	assert.Zero(t, legacy.healthProbes.Load())
+}

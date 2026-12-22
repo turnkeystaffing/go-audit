@@ -30,17 +30,35 @@ type testAuditServer struct {
 	healthy        atomic.Bool
 	receivedEvents []httpEventDTO
 	batchCalls     atomic.Int32
+	healthProbes   atomic.Int32 // GET requests to the health path
+	otherRequests  atomic.Int32 // requests to any path it doesn't serve (answered 404)
 	mu             sync.Mutex
 	batchHandler   func(w http.ResponseWriter, r *http.Request) // override for error injection
 }
 
 func newTestAuditServer(t *testing.T) *testAuditServer {
 	t.Helper()
+	return newTestAuditServerAt(t, "/health/live")
+}
+
+// newTestAuditServerAt serves its liveness probe at healthPath only (GET; other methods get
+// 405, other paths 404).
+func newTestAuditServerAt(t *testing.T, healthPath string) *testAuditServer {
+	t.Helper()
 	s := &testAuditServer{}
 	s.healthy.Store(true)
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/health/live", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		s.otherRequests.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc(healthPath, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		s.healthProbes.Add(1)
 		if s.healthy.Load() {
 			w.WriteHeader(http.StatusOK)
 		} else {
@@ -718,9 +736,9 @@ func retriesOf(fr *FileReplayer, stem string) int {
 
 func TestFileReplayer_ReplayFiles_PoisonPillMovesToFailed(t *testing.T) {
 	srv := newTestAuditServer(t)
-	// Always fail
+	// Always rejected as invalid (a failure of the file, so it counts toward quarantine)
 	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
+		w.WriteHeader(http.StatusBadRequest)
 	}
 
 	hw := newTestHTTPWriter(t, srv.server.URL)
@@ -1035,8 +1053,8 @@ func TestFileReplayer_PoisonPillContinuesProcessingSubsequentFiles(t *testing.T)
 				return
 			}
 		}
-		// Poison file — always 500
-		w.WriteHeader(http.StatusInternalServerError)
+		// Poison file — always rejected as invalid (400)
+		w.WriteHeader(http.StatusBadRequest)
 	}
 
 	hw := newTestHTTPWriter(t, srv.server.URL)

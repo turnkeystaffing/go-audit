@@ -341,7 +341,7 @@ func (w *HTTPWriter) doRequest(ctx context.Context, body []byte, token string, e
 	}
 
 	// Non-2xx responses
-	statusErr := fmt.Errorf("http writer: delivery failed with status %d", resp.StatusCode)
+	statusErr := &statusError{code: resp.StatusCode}
 
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests:
@@ -456,6 +456,16 @@ func (w *HTTPWriter) Name() string {
 }
 
 // retryableError wraps an error that indicates a transient failure eligible for retry.
+// statusError is a non-2xx answer from the batch endpoint. The FileReplayer reads the code to
+// tell a batch the audit service rejects (a failure of the file) from a failure of the path.
+type statusError struct {
+	code int
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("http writer: delivery failed with status %d", e.code)
+}
+
 type retryableError struct {
 	err        error
 	retryAfter time.Duration // non-zero if server provided Retry-After
