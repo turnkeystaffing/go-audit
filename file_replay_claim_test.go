@@ -267,14 +267,17 @@ func TestFileReplay_ClaimedFileReplayedBeforeNewerFileOfSameDay(t *testing.T) {
 	srv := newTestAuditServer(t)
 	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
 
-	older, newer := makeTestFinalEvent(), makeTestFinalEvent()
-	writeTestJSONL(t, dir, "audit-2026-01-01.replay-1700000000000000000.jsonl", []FinalAuditEvent{older})
+	oldest, older, newer := makeTestFinalEvent(), makeTestFinalEvent(), makeTestFinalEvent()
+	writeTestJSONL(t, dir, "audit-2026-01-01.replay-1800000000000000000.jsonl", []FinalAuditEvent{older})
+	writeTestJSONL(t, dir, "audit-2026-01-01.replay-1700000000000000000.jsonl", []FinalAuditEvent{oldest})
 	writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{newer})
-	ageFile(t, filepath.Join(dir, "audit-2026-01-01.replay-1700000000000000000.jsonl"))
-	ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
+	for _, name := range jsonlFiles(t, dir) {
+		ageFile(t, filepath.Join(dir, name))
+	}
 
 	require.NoError(t, fr.replayFiles(context.Background()))
-	assert.Equal(t, []string{older.ID.String(), newer.ID.String()}, receivedIDs(srv))
+	assert.Equal(t, []string{oldest.ID.String(), older.ID.String(), newer.ID.String()}, receivedIDs(srv),
+		"claimed files by claim time, then the unclaimed file")
 }
 
 // #4: a file that can't be claimed (its claimed name is too long for the file system)
@@ -296,6 +299,96 @@ func TestFileReplay_ClaimKeepsFailing_CountedAndLaterFilesReplayed(t *testing.T)
 	require.Error(t, fr.replayFiles(context.Background()))
 	assert.Equal(t, 1, fr.fileRetries[stuck], "a failed claim counts as a failed attempt")
 
+	// Its quarantine name is too long too: the move fails, the file is skipped and stays
+	// counted, and the files after it are replayed on this run and the next ones.
 	require.NoError(t, fr.replayFiles(context.Background()))
 	assert.Equal(t, []string{good.ID.String()}, receivedIDs(srv), "the files after it are replayed")
+
+	later := makeTestFinalEvent()
+	writeTestJSONL(t, dir, "audit-2026-01-02.jsonl", []FinalAuditEvent{later})
+	ageFile(t, filepath.Join(dir, "audit-2026-01-02.jsonl"))
+	require.NoError(t, fr.replayFiles(context.Background()), "the stuck file no longer blocks")
+	assert.Equal(t, []string{good.ID.String(), later.ID.String()}, receivedIDs(srv))
+	assert.Equal(t, []string{stuck}, jsonlFiles(t, dir))
+}
+
+// A file whose claimed name is too long but whose quarantine name fits is moved to .failed.
+func TestFileReplay_ClaimKeepsFailing_QuarantinedAfterRetryLimit(t *testing.T) {
+	dir := t.TempDir()
+	srv := newTestAuditServer(t)
+	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+	fr.maxFileRetries = 1
+
+	stuck := strings.Repeat("a", 225) + ".jsonl" // claimed: 225+27+6 > 255; .failed name: 225+20+6 <= 255
+	writeTestJSONL(t, dir, stuck, []FinalAuditEvent{makeTestFinalEvent()})
+	ageFile(t, filepath.Join(dir, stuck))
+
+	require.Error(t, fr.replayFiles(context.Background()))
+	require.NoError(t, fr.replayFiles(context.Background()))
+	failed, err := os.ReadDir(filepath.Join(dir, ".failed"))
+	require.NoError(t, err)
+	assert.Len(t, failed, 1, "quarantined")
+	assert.Empty(t, jsonlFiles(t, dir))
+	assert.Empty(t, fr.fileRetries)
+}
+
+// #1 (round 2): failed claims of today's file don't count against the next file the writer
+// creates under the same name after a claim worked.
+func TestFileReplay_ClaimFailuresNotCountedAgainstNextFileOfSameName(t *testing.T) {
+	dir := t.TempDir()
+	srv := newTestAuditServer(t)
+	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+	fr.maxFileRetries = 2
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	failClaims := func(fail bool) {
+		mode := os.FileMode(0o700)
+		if fail {
+			mode = 0o500 // no rename in the directory
+		}
+		require.NoError(t, os.Chmod(dir, mode))
+	}
+
+	first := makeTestFinalEvent()
+	writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{first})
+	ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
+	failClaims(true)
+	require.Error(t, fr.replayFiles(context.Background()))
+	failClaims(false)
+	require.NoError(t, fr.replayFiles(context.Background()))
+
+	// A second outage the same day: the writer creates the same name again.
+	second := makeTestFinalEvent()
+	writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{second})
+	ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
+	failClaims(true)
+	require.Error(t, fr.replayFiles(context.Background()))
+	failClaims(false)
+	require.NoError(t, fr.replayFiles(context.Background()))
+
+	assert.Equal(t, []string{first.ID.String(), second.ID.String()}, receivedIDs(srv), "both replayed, none quarantined")
+	_, err := os.Stat(filepath.Join(dir, ".failed"))
+	assert.True(t, os.IsNotExist(err), "nothing moved to .failed")
+}
+
+// #2 (round 2): quarantining the writer's own file goes through the writer's lock too, so it
+// closes its file and its next batch starts a new one.
+func TestFileReplay_QuarantineOfWritersFile_ClosesItUnderTheLock(t *testing.T) {
+	dir := t.TempDir()
+	fw := newClaimTestWriter(t, dir)
+	srv := newTestAuditServer(t)
+	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+	fr.writer = fw
+	fr.maxFileRetries = 1
+
+	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+	ageFile(t, todaysFile(dir))
+	fr.fileRetries[filepath.Base(todaysFile(dir))] = 1 // its claims failed before
+
+	require.NoError(t, fr.replayFiles(context.Background()))
+	failed, err := os.ReadDir(filepath.Join(dir, ".failed"))
+	require.NoError(t, err)
+	require.Len(t, failed, 1)
+	fw.mu.Lock()
+	defer fw.mu.Unlock()
+	assert.Nil(t, fw.currentFile, "the quarantine closed the writer's file under its lock")
 }
