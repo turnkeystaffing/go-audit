@@ -562,7 +562,11 @@ func TestFileReplay_EnvironmentFailures_NotCountedThenReplayed(t *testing.T) {
 
 			srv.batchHandler = handler
 			for range 3 { // past maxFileRetries
-				require.Error(t, fr.replayFiles(context.Background()))
+				err := fr.replayFiles(context.Background())
+				require.Error(t, err)
+				if name == "413" {
+					assert.Contains(t, err.Error(), "lower FileReplay.BatchSize", "the fix is the batch size, not the file")
+				}
 			}
 			assert.Empty(t, fr.fileRetries, "not counted")
 			assert.NoDirExists(t, filepath.Join(dir, ".failed"))
