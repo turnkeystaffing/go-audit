@@ -26,8 +26,9 @@ type FileWriter struct {
 	currentSize   int64
 	currentDate   string
 	mu            sync.Mutex
-	lastHealthAt  time.Time // last successful health check timestamp
-	lastHealthErr error     // cached health check result
+	lastHealthAt  time.Time        // last successful health check timestamp
+	lastHealthErr error            // cached health check result
+	now           func() time.Time // the clock rotation reads (time.Now; pinned in tests)
 }
 
 // NewFileWriter creates a new file-based audit writer.
@@ -49,6 +50,7 @@ func NewFileWriter(directory, rotation string, maxSize int64, log *slog.Logger) 
 		rotation:  rotation,
 		maxSize:   maxSize,
 		log:       log,
+		now:       time.Now,
 	}, nil
 }
 
@@ -127,7 +129,7 @@ func (w *FileWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 
 // ensureFile opens the current log file or creates a new one.
 func (w *FileWriter) ensureFile() error {
-	now := time.Now()
+	now := w.now()
 	var dateFormat string
 
 	switch w.rotation {
@@ -190,22 +192,6 @@ func (w *FileWriter) openFileGone() bool {
 	return err != nil || !os.SameFile(onDisk, open)
 }
 
-// isOpenFile reports whether path names the file this writer has open (mu must be held).
-func (w *FileWriter) isOpenFile(path string) bool {
-	if w.currentFile == nil {
-		return false
-	}
-	onDisk, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	open, err := w.currentFile.Stat()
-	if err != nil {
-		return false
-	}
-	return os.SameFile(onDisk, open)
-}
-
 // closeCurrent closes the open file (rotation, a claim, a file gone from its path), logging a
 // close error; ensureFile opens the next file either way (mu must be held, with a file open).
 func (w *FileWriter) closeCurrent() {
@@ -220,11 +206,13 @@ func (w *FileWriter) closeCurrent() {
 // claimFile renames path to dest for a FileReplayer. When path is the file this writer has
 // open, the writer closes it first, under its lock, so no batch can be written into dest
 // after the replayer has read it; the next batch opens a new file at path (AIN-347 AC-26).
+// The file is recognised by its name (both use one directory), not by a file system check,
+// which could fail and leave dest open here; closing it needlessly only means a reopen.
 func (w *FileWriter) claimFile(path, dest string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.isOpenFile(path) {
+	if w.currentFile != nil && filepath.Base(path) == filepath.Base(w.currentPath) {
 		w.closeCurrent()
 	}
 	return os.Rename(path, dest)
