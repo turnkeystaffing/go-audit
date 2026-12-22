@@ -88,7 +88,8 @@ func calcBackoff(base, max time.Duration, attempt int) time.Duration {
 // only the claimed file is removed after its events are sent (AIN-347 AC-26). A claimed file
 // left by a stopped replay is replayed under its claimed name on the next run. Only a file the
 // replayer can't read counts toward quarantine in .failed; no answer of the audit service does
-// (see replayFiles: file, local and path failures). It does NOT implement AuditWriter — it is a lifecycle component with Start()/Shutdown().
+// (see replayFiles: file, local and path failures).
+// It does NOT implement AuditWriter — it is a lifecycle component with Start()/Shutdown().
 type FileReplayer struct {
 	httpWriter     *HTTPWriter
 	directory      string
@@ -315,10 +316,10 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 		// counted and the run goes on; a failure local to this file (open, remove) is skipped,
 		// not counted, and the run goes on; anything else is a failure of the path to the audit
 		// service, which every file would hit: the run stops, so later files don't resend their
-		// batches into it. No answer of the audit service counts against a file: it rejects a
-		// batch only when it is malformed, empty or over its max_batch_size (get-native-platform
-		// internal/audit/gateway/request_parser.go ParseBatchEvents) and reports invalid events
-		// in a 202, so a non-202 answer is never about the file's events.
+		// batches into it. No answer of the audit service counts against a file: the service
+		// (get-native-platform's audit ingestion) refuses a batch as a whole only when it is
+		// malformed, empty or over its max_batch_size, and reports invalid events in a 202, so a
+		// non-202 answer is never about the file's events.
 		if err := fr.replayFile(ctx, filePath); err != nil {
 			switch {
 			case isFileFailure(err):
@@ -364,7 +365,10 @@ func (s *stuckFiles) err() error {
 	return &stuckError{count: s.count, first: s.first}
 }
 
-// stuckError names the first cause once, without its own "file replayer: " prefix.
+// replayerErrPrefix starts the errors FileReplayer returns.
+const replayerErrPrefix = "file replayer: "
+
+// stuckError names the first cause once, without its own replayerErrPrefix.
 type stuckError struct {
 	count int
 	first error
@@ -372,7 +376,7 @@ type stuckError struct {
 
 func (e *stuckError) Error() string {
 	return fmt.Sprintf("file replayer: %d file(s) could not be replayed this run, first: %s",
-		e.count, strings.TrimPrefix(e.first.Error(), "file replayer: "))
+		e.count, strings.TrimPrefix(e.first.Error(), replayerErrPrefix))
 }
 
 func (e *stuckError) Unwrap() error { return e.first }
@@ -394,7 +398,7 @@ const maxReplayLineSize = 1 << 20
 func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 	f, err := os.Open(filePath)
 	if err != nil {
-		return &localFailure{err: fmt.Errorf("file replayer: open file: %w", err)}
+		return &localFailure{err: fmt.Errorf(replayerErrPrefix+"open file: %w", err)}
 	}
 	defer f.Close()
 
@@ -442,7 +446,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 	}
 
 	if err := scanner.Err(); err != nil {
-		return &fileFailure{err: fmt.Errorf("file replayer: scan file: %w", err)} // e.g. a line over maxReplayLineSize
+		return &fileFailure{err: fmt.Errorf(replayerErrPrefix+"scan file: %w", err)} // e.g. a line over maxReplayLineSize
 	}
 
 	// Send remaining events
@@ -460,7 +464,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 
 	// All events sent — delete file
 	if err := os.Remove(filePath); err != nil {
-		return &localFailure{err: fmt.Errorf("file replayer: remove file: %w", err)}
+		return &localFailure{err: fmt.Errorf(replayerErrPrefix+"remove file: %w", err)}
 	}
 
 	fr.log.Info("file replayer: file replayed and deleted",

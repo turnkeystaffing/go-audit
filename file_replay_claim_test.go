@@ -527,26 +527,11 @@ func TestFileReplay_EnvironmentFailures_NotCountedThenReplayed(t *testing.T) {
 		// a misrouted or renamed route, a proxy's limits or redirects: not the audit service judging the batch
 		"404": plain(http.StatusNotFound), "405": plain(http.StatusMethodNotAllowed), "410": plain(http.StatusGone),
 		"413": plain(http.StatusRequestEntityTooLarge), "302": plain(http.StatusFound), "200": plain(http.StatusOK),
-		"404 with the service's JSON error": func(w http.ResponseWriter, r *http.Request) { rejectBatch(w, http.StatusNotFound) },
-		// the audit service answers 400 only for a malformed, empty or oversized batch (its
-		// request_parser.go); per-event problems come back as 202: never the file's fault
+		// the audit service refuses a batch as a whole only when it is malformed, empty or over
+		// its max_batch_size, and reports invalid events in a 202: never the file's fault (the
+		// body is ignored)
 		"400 with the service's JSON error": func(w http.ResponseWriter, r *http.Request) { rejectBatch(w, http.StatusBadRequest) },
-		"422 with JSON error":               func(w http.ResponseWriter, r *http.Request) { rejectBatch(w, http.StatusUnprocessableEntity) },
-		"400 HTML page from a proxy": func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/html")
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte("<html><body>400 Bad Request</body></html>"))
-		},
-		"400 error body sent as text/plain": func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/plain")
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"invalid_request"}`))
-		},
-		"400 JSON without an error code": func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"message":"bad request"}`))
-		},
+		"422":                               plain(http.StatusUnprocessableEntity),
 	}
 	for name, handler := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -581,24 +566,32 @@ func TestFileReplay_EnvironmentFailures_NotCountedThenReplayed(t *testing.T) {
 }
 
 // A path failure (every file would fail the same way) stops the run, so later files don't
-// resend their batches into it.
+// resend their batches into it; 400 and 422 too.
 func TestFileReplay_PathFailure_StopsTheRun(t *testing.T) {
-	dir := t.TempDir()
-	srv := newTestAuditServer(t)
-	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
-	var posts atomic.Int32
-	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) {
-		posts.Add(1)
-		w.WriteHeader(http.StatusServiceUnavailable)
+	for name, handler := range map[string]func(http.ResponseWriter, *http.Request){
+		"503":                               func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) },
+		"400 with the service's JSON error": func(w http.ResponseWriter, r *http.Request) { rejectBatch(w, http.StatusBadRequest) },
+		"422":                               func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusUnprocessableEntity) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			srv := newTestAuditServer(t)
+			fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+			var posts atomic.Int32
+			srv.batchHandler = func(w http.ResponseWriter, r *http.Request) {
+				posts.Add(1)
+				handler(w, r)
+			}
+			fr.batchSize = 1 // two events per file: the first fails on the full-batch send path
+			for _, day := range []string{"01", "02", "03"} {
+				writeTestJSONL(t, dir, "audit-2026-01-"+day+".jsonl", []FinalAuditEvent{makeTestFinalEvent(), makeTestFinalEvent()})
+				ageFile(t, filepath.Join(dir, "audit-2026-01-"+day+".jsonl"))
+			}
+			require.Error(t, fr.replayFiles(context.Background()))
+			assert.Equal(t, int32(1), posts.Load(), "one batch tried, then the run stops")
+			assert.Empty(t, fr.fileRetries)
+		})
 	}
-	fr.batchSize = 1 // two events per file: the first fails on the full-batch send path
-	for _, day := range []string{"01", "02", "03"} {
-		writeTestJSONL(t, dir, "audit-2026-01-"+day+".jsonl", []FinalAuditEvent{makeTestFinalEvent(), makeTestFinalEvent()})
-		ageFile(t, filepath.Join(dir, "audit-2026-01-"+day+".jsonl"))
-	}
-	require.Error(t, fr.replayFiles(context.Background()))
-	assert.Equal(t, int32(1), posts.Load(), "one batch tried, then the run stops")
-	assert.Empty(t, fr.fileRetries)
 }
 
 // A file that can't be removed after its events were sent is a local failure: not counted,
@@ -633,7 +626,9 @@ func TestFileReplay_RemoveFails_SkippedNotCountedSentAgain(t *testing.T) {
 }
 
 // canceledAfterFirstCheck is a context whose Err reports cancellation from its second call on:
-// replayFiles checks it once before each file, so the run is canceled before the second file.
+// replayFiles checks it once before each file, and the first file here (unreadable) fails before
+// replayFile checks it, so the run is canceled before the second file. If replayFile starts
+// checking ctx.Err() before scanning, this test must count only replayFiles' checks.
 type canceledAfterFirstCheck struct {
 	context.Context
 	calls atomic.Int32
@@ -731,6 +726,7 @@ func TestFileReplay_UnreadableLine_CountedAndQuarantined(t *testing.T) {
 	err := fr.replayFiles(context.Background())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "file replayer: 1 file(s) could not be replayed this run, first: scan file: ")
+	assert.ErrorIs(t, err, bufio.ErrTooLong, "the summary unwraps to its first cause")
 	require.Len(t, fr.fileRetries, 1, "counted")
 	for _, want := range []string{`level=WARN msg="file replayer: file replay failed" file=audit-2026-01-01.replay-`, "counted=true retry_count=1", `error="file replayer: scan file: `} {
 		assert.Contains(t, logs.String(), want)

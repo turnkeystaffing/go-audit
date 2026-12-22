@@ -41,8 +41,6 @@ func newTestAuditServer(t *testing.T) *testAuditServer {
 	return newTestAuditServerAt(t, "/health/live")
 }
 
-// rejectBatch answers with the audit service's JSON error (get-native-platform httputil
-// SendError), as it does for a batch over its max_batch_size.
 // writePoisonJSONL writes a file the replayer can't read: one line over maxReplayLineSize. That
 // is the only failure counted against a file (no HTTP answer is, see FileReplayer).
 func writePoisonJSONL(t *testing.T, dir, name string) {
@@ -50,6 +48,8 @@ func writePoisonJSONL(t *testing.T, dir, name string) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("x", maxReplayLineSize+1)+"\n"), 0o600))
 }
 
+// rejectBatch answers with the audit service's JSON error (its SendError), as it does for a
+// batch over its max_batch_size. The replayer ignores the body: it is a path failure.
 func rejectBatch(w http.ResponseWriter, status int) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -1063,8 +1063,7 @@ func TestFileReplayer_PoisonPillContinuesProcessingSubsequentFiles(t *testing.T)
 				return
 			}
 		}
-		// Anything else (the poison file is never sent: it can't be read)
-		w.WriteHeader(http.StatusInternalServerError)
+		w.WriteHeader(http.StatusInternalServerError) // not reached: the poison file is never sent
 	}
 
 	hw := newTestHTTPWriter(t, srv.server.URL)
@@ -1072,11 +1071,8 @@ func TestFileReplayer_PoisonPillContinuesProcessingSubsequentFiles(t *testing.T)
 	fr := newTestFileReplayer(t, dir, hw)
 	fr.maxFileRetries = 1 // Fail after 1 retry for quick quarantine
 
-	// Poison file (first alphabetically)
-	poisonEvent := makeTestFinalEvent()
-	poisonEvent.ContextData["poison"] = true
-	_ = poisonEvent
-	writePoisonJSONL(t, dir, "audit-2026-01-01.jsonl") // unreadable: never sent
+	// Poison file (first alphabetically): unreadable, never sent
+	writePoisonJSONL(t, dir, "audit-2026-01-01.jsonl")
 
 	// Good file (second alphabetically)
 	goodEvent := makeTestFinalEvent()
