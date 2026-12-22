@@ -30,9 +30,14 @@ func newClaimTestWriter(t *testing.T, dir string) *FileWriter {
 	return fw
 }
 
-// todaysFile is the file the FileWriter writes to today (daily rotation).
-func todaysFile(dir string) string {
-	return filepath.Join(dir, "audit-"+time.Now().Format("2006-01-02")+".jsonl")
+// writerFile is the file the FileWriter has open, by the path it opened it at (reading the clock
+// again for the date would fail a test that runs past midnight).
+func writerFile(t *testing.T, fw *FileWriter) string {
+	t.Helper()
+	fw.mu.Lock()
+	defer fw.mu.Unlock()
+	require.NotEmpty(t, fw.currentPath, "the writer has a file open")
+	return fw.currentPath
 }
 
 // ageFile moves a file's modification time past the replayer's 60 s active-file guard.
@@ -89,36 +94,120 @@ func TestFileReplay_SecondOutageSameDay_EventsOnDiskAndReplayed(t *testing.T) {
 
 	first := makeTestFinalEvent()
 	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{first}))
-	ageFile(t, todaysFile(dir))
+	ageFile(t, writerFile(t, fw))
 	require.NoError(t, fr.replayFiles(context.Background()))
 	require.Equal(t, []string{first.ID.String()}, receivedIDs(srv))
 
 	// A second outage the same day: the event must reach a file on disk.
 	second := makeTestFinalEvent()
 	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{second}))
-	require.FileExists(t, todaysFile(dir), "the second outage's events are written to a file on disk")
-	assert.Equal(t, []uuid.UUID{second.ID}, eventIDsInFile(t, todaysFile(dir)))
+	require.FileExists(t, writerFile(t, fw), "the second outage's events are written to a file on disk")
+	assert.Equal(t, []uuid.UUID{second.ID}, eventIDsInFile(t, writerFile(t, fw)))
 
-	ageFile(t, todaysFile(dir))
+	ageFile(t, writerFile(t, fw))
 	require.NoError(t, fr.replayFiles(context.Background()))
 	assert.Equal(t, []string{first.ID.String(), second.ID.String()}, receivedIDs(srv), "and replayed later")
 	assert.Empty(t, jsonlFiles(t, dir))
 }
 
 // Without the router's wiring (a replayer built on its own), the writer still notices that
-// its file was removed and opens a new one.
-func TestFileWriter_FileRemovedUnderIt_ReopensOnNextBatch(t *testing.T) {
+// its path no longer names its file, and opens the file at that path.
+func TestFileWriter_FileGoneUnderIt_ReopensOnNextBatch(t *testing.T) {
+	for name, takeAway := range map[string]func(t *testing.T, path string){
+		"removed": func(t *testing.T, path string) { require.NoError(t, os.Remove(path)) },
+		"renamed, another file at its path": func(t *testing.T, path string) {
+			require.NoError(t, os.Rename(path, path+".moved"))
+			require.NoError(t, os.WriteFile(path, nil, 0o600))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fw := newClaimTestWriter(t, t.TempDir())
+			require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+			takeAway(t, writerFile(t, fw))
+
+			second := makeTestFinalEvent()
+			require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{second}))
+			require.FileExists(t, writerFile(t, fw))
+			assert.Equal(t, []uuid.UUID{second.ID}, eventIDsInFile(t, writerFile(t, fw)))
+		})
+	}
+}
+
+// A path the writer can't check (here a directory it can't search for a moment) doesn't mean
+// its file is gone: the open file still takes writes, and closing it would lose the batch.
+func TestFileWriter_PathCannotBeChecked_KeepsItsOpenFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can search a directory with mode 000")
+	}
+	dir := t.TempDir()
+	fw := newClaimTestWriter(t, dir)
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	var want []uuid.UUID
+	for _, mode := range []os.FileMode{0o700, 0, 0o700} {
+		require.NoError(t, os.Chmod(dir, mode))
+		event := makeTestFinalEvent()
+		want = append(want, event.ID)
+		require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{event}))
+	}
+	assert.Equal(t, want, eventIDsInFile(t, writerFile(t, fw)), "no event lost while the path couldn't be checked")
+}
+
+// A failed close at a date rotation doesn't leave the writer stuck on the closed file.
+func TestFileWriter_CloseFailsAtRotation_OpensTheNextFile(t *testing.T) {
+	fw := newClaimTestWriter(t, t.TempDir())
+	first, second := makeTestFinalEvent(), makeTestFinalEvent()
+	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{first}))
+
+	fw.mu.Lock()
+	require.NoError(t, fw.currentFile.Close()) // the writer's own close now fails
+	fw.currentDate = "2026-01-01"              // the date changed since the file was opened
+	fw.mu.Unlock()
+
+	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{second}))
+	assert.Equal(t, []uuid.UUID{first.ID, second.ID}, eventIDsInFile(t, writerFile(t, fw)))
+}
+
+// A claim waits for the batch being written: with a producer writing all the time, every event
+// is in exactly one claimed file. Without the writer's lock the claim closes the file in the
+// middle of a batch.
+func TestFileWriter_ClaimsWhileWriting_NoEventLost(t *testing.T) {
+	const batches, batchSize = 50, 20
 	dir := t.TempDir()
 	fw := newClaimTestWriter(t, dir)
 
-	first := makeTestFinalEvent()
-	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{first}))
-	require.NoError(t, os.Remove(todaysFile(dir)))
+	var written []uuid.UUID
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range batches {
+			batch := make([]FinalAuditEvent, batchSize)
+			for i := range batch {
+				batch[i] = makeTestFinalEvent()
+				written = append(written, batch[i].ID)
+			}
+			assert.NoError(t, fw.WriteBatch(context.Background(), batch))
+		}
+	}()
 
-	second := makeTestFinalEvent()
-	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{second}))
-	require.FileExists(t, todaysFile(dir))
-	assert.Equal(t, []uuid.UUID{second.ID}, eventIDsInFile(t, todaysFile(dir)))
+	var claimed []uuid.UUID
+	claimAll := func() {
+		for _, name := range jsonlFiles(t, dir) {
+			dest := filepath.Join(dir, claimedReplayName(name))
+			require.NoError(t, fw.claimFile(filepath.Join(dir, name), dest))
+			claimed = append(claimed, eventIDsInFile(t, dest)...)
+			require.NoError(t, os.Remove(dest))
+		}
+	}
+	for writing := true; writing; {
+		select {
+		case <-done:
+			writing = false
+		default:
+		}
+		claimAll() // once more after the last batch
+	}
+	assert.Equal(t, written, claimed)
 }
 
 func TestFileReplay_EventWrittenDuringReplay_NotRemovedUnsent(t *testing.T) {
@@ -130,7 +219,7 @@ func TestFileReplay_EventWrittenDuringReplay_NotRemovedUnsent(t *testing.T) {
 
 	first := makeTestFinalEvent()
 	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{first}))
-	ageFile(t, todaysFile(dir))
+	ageFile(t, writerFile(t, fw))
 
 	// The audit service fails again while the replay runs: the producer writes an event
 	// to its file between the replayer reading the file and removing it.
@@ -153,8 +242,8 @@ func TestFileReplay_EventWrittenDuringReplay_NotRemovedUnsent(t *testing.T) {
 	require.NoError(t, fr.replayFiles(context.Background()))
 	require.Equal(t, []string{first.ID.String()}, received)
 
-	require.FileExists(t, todaysFile(dir), "the event written during the replay is still on disk")
-	assert.Equal(t, []uuid.UUID{during.ID}, eventIDsInFile(t, todaysFile(dir)))
+	require.FileExists(t, writerFile(t, fw), "the event written during the replay is still on disk")
+	assert.Equal(t, []uuid.UUID{during.ID}, eventIDsInFile(t, writerFile(t, fw)))
 }
 
 // A replay stopped after claiming its file (a crash, a shutdown) leaves the claimed file;
@@ -178,6 +267,55 @@ func TestFileReplay_ClaimedFileLeftByStoppedReplay_ReplayedNextRun(t *testing.T)
 	require.NoError(t, fr.replayFiles(context.Background()))
 	assert.Equal(t, []string{left.ID.String()}, receivedIDs(srv))
 	assert.Empty(t, jsonlFiles(t, dir), "replayed and removed, not claimed again")
+}
+
+// The 60 s active-file guard protects a file the writer may still write to. A claimed file isn't
+// one when the claim goes through the writer, so a file claimed just before a crash is replayed
+// on the next run however recent it is. A replayer on its own keeps the guard: its plain rename
+// doesn't wait for a batch being written.
+func TestFileReplay_RecentClaimedFile_ReplayedWhenClaimsGoThroughTheWriter(t *testing.T) {
+	for name, wired := range map[string]bool{"wired to the writer": true, "on its own": false} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			srv := newTestAuditServer(t)
+			fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+			left := makeTestFinalEvent()
+			const file = "audit-2026-01-01.replay-1700000000000000000.jsonl"
+			writeTestJSONL(t, dir, file, []FinalAuditEvent{left}) // modified just now
+
+			if !wired {
+				require.NoError(t, fr.replayFiles(context.Background()))
+				assert.Empty(t, receivedIDs(srv))
+				assert.Equal(t, []string{file}, jsonlFiles(t, dir))
+				return
+			}
+			fr.writer = newClaimTestWriter(t, dir)
+			require.NoError(t, fr.replayFiles(context.Background()))
+			assert.Equal(t, []string{left.ID.String()}, receivedIDs(srv))
+			assert.Empty(t, jsonlFiles(t, dir))
+		})
+	}
+}
+
+// A file gone between the scan and its claim is no failure: the run succeeds without it.
+func TestFileReplay_FileGoneSinceTheScan_Skipped(t *testing.T) {
+	dir := t.TempDir()
+	srv := newTestAuditServer(t)
+	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+	for _, name := range []string{"audit-2026-01-01.jsonl", "audit-2026-01-02.jsonl"} {
+		writeTestJSONL(t, dir, name, []FinalAuditEvent{makeTestFinalEvent()})
+		ageFile(t, filepath.Join(dir, name))
+	}
+	var posts atomic.Int32
+	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) {
+		posts.Add(1)
+		assert.NoError(t, os.Remove(filepath.Join(dir, "audit-2026-01-02.jsonl")))
+		w.WriteHeader(http.StatusAccepted)
+	}
+
+	require.NoError(t, fr.replayFiles(context.Background()))
+	assert.Equal(t, int32(1), posts.Load())
+	assert.Empty(t, jsonlFiles(t, dir))
 }
 
 // A replay that fails keeps its events in the claimed file and retries it.
@@ -230,7 +368,7 @@ func TestFileReplay_WiredClaim_ClosesTheWritersFileBeforeReading(t *testing.T) {
 	fr.writer = fw
 
 	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
-	ageFile(t, todaysFile(dir))
+	ageFile(t, writerFile(t, fw))
 
 	var openDuringReplay bool
 	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) {
@@ -383,8 +521,8 @@ func TestFileReplay_UnclaimedFileNeverQuarantined(t *testing.T) {
 
 	event := makeTestFinalEvent()
 	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{event}))
-	ageFile(t, todaysFile(dir))
-	fr.fileRetries[filepath.Base(todaysFile(dir))] = 5 // a count under the writer's reused name
+	ageFile(t, writerFile(t, fw))
+	fr.fileRetries[filepath.Base(writerFile(t, fw))] = 5 // a count under the writer's reused name
 
 	require.NoError(t, fr.replayFiles(context.Background()))
 	assert.Equal(t, []string{event.ID.String()}, receivedIDs(srv))
@@ -500,9 +638,9 @@ func TestFileReplay_AuditServiceServingHealthLive_BufferedFileReplayed(t *testin
 				assert.Equal(t, []string{event.ID.String()}, received())
 				return
 			}
-			// The writer probes /health/live, which this server doesn't serve: wait until the
-			// replayer has checked health several times, then stop it before asserting.
-			// Health caches its result for 30 s, so one probe decides every check in this test.
+			// The writer probes /health/live, which this server doesn't serve: wait for that probe
+			// (Health caches its result for 30 s, so it decides every check in this test), let the
+			// replayer run some more checks, then stop it before asserting.
 			require.Eventually(t, func() bool { return srv.otherRequests.Load() >= 1 }, 2*time.Second, time.Millisecond,
 				"the replayer probed the path it checks (404 here)")
 			time.Sleep(20 * time.Millisecond) // many check intervals (1 ms) on the cached unhealthy result
@@ -625,10 +763,10 @@ func TestFileReplay_RemoveFails_SkippedNotCountedSentAgain(t *testing.T) {
 	assert.Empty(t, jsonlFiles(t, dir))
 }
 
-// canceledAfterFirstCheck is a context whose Err reports cancellation from its second call on:
-// replayFiles checks it once before each file, and the first file here (unreadable) fails before
-// replayFile checks it, so the run is canceled before the second file. If replayFile starts
-// checking ctx.Err() before scanning, this test must count only replayFiles' checks.
+// canceledAfterFirstCheck is a context whose Err reports cancellation from its second call on.
+// replayFiles checks it once before each file and replayFile before each batch it sends, so the
+// run is canceled before the second file when the first is unreadable (it fails before sending),
+// and inside the first file when that one is readable.
 type canceledAfterFirstCheck struct {
 	context.Context
 	calls atomic.Int32
@@ -656,6 +794,27 @@ func TestFileReplay_CanceledBetweenFiles_KeepsTheSummary(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Contains(t, err.Error(), "file replayer: 1 file(s) could not be replayed this run, first: scan file: ")
 	assert.Empty(t, receivedIDs(srv), "canceled before the second file")
+}
+
+// A run canceled inside a file (a shutdown) sends nothing more, doesn't count the file and
+// leaves it on disk for the next run.
+func TestFileReplay_CanceledInsideAFile_NotCountedKeptOnDisk(t *testing.T) {
+	for name, batchSize := range map[string]int{"before a full batch": 1, "before the last batch": 100} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			srv := newTestAuditServer(t)
+			fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+			fr.batchSize = batchSize
+			const file = "audit-2026-01-01.replay-1700000000000000000.jsonl"
+			writeTestJSONL(t, dir, file, []FinalAuditEvent{makeTestFinalEvent()})
+			ageFile(t, filepath.Join(dir, file))
+
+			require.ErrorIs(t, fr.replayFiles(&canceledAfterFirstCheck{Context: context.Background()}), context.Canceled)
+			assert.Empty(t, receivedIDs(srv))
+			assert.Empty(t, fr.fileRetries, "not counted")
+			assert.Equal(t, []string{file}, jsonlFiles(t, dir))
+		})
+	}
 }
 
 // A file that can't be opened is skipped for this run, not counted; the files after it are

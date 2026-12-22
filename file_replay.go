@@ -215,7 +215,7 @@ func (fr *FileReplayer) runLoop(ctx context.Context) {
 func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 	entries, err := os.ReadDir(fr.directory)
 	if err != nil {
-		return fmt.Errorf("file replayer: read directory: %w", err)
+		return fmt.Errorf(replayerErrPrefix+"read directory: %w", err)
 	}
 
 	// Filter and sort JSONL files chronologically (oldest first, see replayOrderKey)
@@ -256,8 +256,11 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 	now := time.Now()
 	var stuck stuckFiles // files this run couldn't replay and went past
 	for _, f := range files {
-		// Active file guard: skip files modified within 60 seconds (G17)
-		if now.Sub(f.modTime) < 60*time.Second {
+		// Active file guard: skip files modified within 60 seconds (G17). Not a claimed file
+		// when claims go through the writer: nothing writes to it any more, however recent it
+		// is, and one left by a crash is replayed on the next run (AIN-347 AC-26).
+		writerDone := fr.writer != nil && isClaimedReplayFile(f.name)
+		if !writerDone && now.Sub(f.modTime) < 60*time.Second {
 			fr.log.Debug("file replayer: skipping active file",
 				"file", f.name,
 				"mod_time", f.modTime)
@@ -315,11 +318,13 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 		// Three outcomes (see fileFailure, localFailure): a file the replayer can't read is
 		// counted and the run goes on; a failure local to this file (open, remove) is skipped,
 		// not counted, and the run goes on; anything else is a failure of the path to the audit
-		// service, which every file would hit: the run stops, so later files don't resend their
-		// batches into it. No answer of the audit service counts against a file: the service
-		// (get-native-platform's audit ingestion) refuses a batch as a whole only when it is
-		// malformed, empty or over its max_batch_size, and reports invalid events in a 202, so a
-		// non-202 answer is never about the file's events.
+		// service: the run stops, so later files don't resend their batches into it. No answer of
+		// the audit service counts against a file: the service (get-native-platform's audit
+		// ingestion) refuses a batch as a whole only when it is malformed, empty, or over its
+		// max_batch_size or body limit. The body limit can depend on the file's events; its files
+		// then wait at the longest backoff until the limit or BatchSize is changed, and none is
+		// quarantined. A 202 can still reject single events, invalid ones and ones the service
+		// failed to process (retryable): HTTPWriter logs them, and they are not sent again.
 		if err := fr.replayFile(ctx, filePath); err != nil {
 			switch {
 			case isFileFailure(err):
@@ -365,7 +370,7 @@ func (s *stuckFiles) err() error {
 	return &stuckError{count: s.count, first: s.first}
 }
 
-// replayerErrPrefix starts the errors FileReplayer returns.
+// replayerErrPrefix starts the errors a replay run returns.
 const replayerErrPrefix = "file replayer: "
 
 // stuckError names the first cause once, without its own replayerErrPrefix.
@@ -375,7 +380,7 @@ type stuckError struct {
 }
 
 func (e *stuckError) Error() string {
-	return fmt.Sprintf("file replayer: %d file(s) could not be replayed this run, first: %s",
+	return fmt.Sprintf(replayerErrPrefix+"%d file(s) could not be replayed this run, first: %s",
 		e.count, strings.TrimPrefix(e.first.Error(), replayerErrPrefix))
 }
 
@@ -515,9 +520,9 @@ func isLocalFailure(err error) bool {
 func writeBatchError(err error) error {
 	var se *statusError
 	if errors.As(err, &se) && (se.code == http.StatusBadRequest || se.code == http.StatusRequestEntityTooLarge) {
-		return fmt.Errorf("file replayer: write batch (check FileReplayConfig.BatchSize against the audit service's max_batch_size and body limit): %w", err)
+		return fmt.Errorf(replayerErrPrefix+"write batch (check FileReplayConfig.BatchSize against the audit service's max_batch_size and body limit): %w", err)
 	}
-	return fmt.Errorf("file replayer: write batch: %w", err)
+	return fmt.Errorf(replayerErrPrefix+"write batch: %w", err)
 }
 
 // claimedReplayMarker marks a file name the replayer has claimed (see FileReplayer).

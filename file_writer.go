@@ -2,7 +2,9 @@ package audit
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -96,10 +98,7 @@ func (w *FileWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 
 		// Check size rotation
 		if w.rotation == "size" && w.currentSize >= w.maxSize {
-			if err := w.rotateFile(); err != nil {
-				w.log.Error("Failed to rotate audit log file",
-					"error", err)
-			}
+			w.closeCurrent()
 			// Reopen file after rotation to continue writing
 			if err := w.ensureFile(); err != nil {
 				w.log.Error("Failed to ensure audit log file after rotation",
@@ -144,15 +143,13 @@ func (w *FileWriter) ensureFile() error {
 
 	// Check if rotation needed (date changed)
 	if w.currentFile != nil && w.currentDate != dateFormat {
-		if err := w.rotateFile(); err != nil {
-			return err
-		}
+		w.closeCurrent()
 	}
 
-	// Reopen when the path no longer names the open file (it was removed or renamed,
-	// e.g. by a FileReplayer not wired to this writer): writing on would put events into
-	// a file nobody can read (AIN-347 AC-26).
-	if w.currentFile != nil && !w.pathNamesOpenFile() {
+	// Reopen when the open file is gone from its path (it was removed or renamed, e.g. by a
+	// FileReplayer not wired to this writer): writing on would put events into a file nobody
+	// can read (AIN-347 AC-26).
+	if w.currentFile != nil && w.openFileGone() {
 		w.closeCurrent()
 	}
 
@@ -180,9 +177,17 @@ func (w *FileWriter) ensureFile() error {
 	return nil
 }
 
-// pathNamesOpenFile reports whether currentPath still names currentFile (mu must be held).
-func (w *FileWriter) pathNamesOpenFile() bool {
-	return w.isOpenFile(w.currentPath)
+// openFileGone reports whether currentPath no longer names currentFile: nothing is there, or
+// another file is. A path that can't be checked (permissions, a mount error) is not gone: the
+// open file still takes writes, and reopening it would fail and lose the batch (mu must be
+// held, with a file open).
+func (w *FileWriter) openFileGone() bool {
+	onDisk, err := os.Stat(w.currentPath)
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	open, err := w.currentFile.Stat()
+	return err != nil || !os.SameFile(onDisk, open)
 }
 
 // isOpenFile reports whether path names the file this writer has open (mu must be held).
@@ -201,11 +206,11 @@ func (w *FileWriter) isOpenFile(path string) bool {
 	return os.SameFile(onDisk, open)
 }
 
-// closeCurrent closes the open file, logging a close error; the writer opens a new file on
-// its next batch either way (mu must be held).
+// closeCurrent closes the open file (rotation, a claim, a file gone from its path), logging a
+// close error; ensureFile opens the next file either way (mu must be held, with a file open).
 func (w *FileWriter) closeCurrent() {
 	if err := w.currentFile.Close(); err != nil {
-		w.log.Warn("Failed to close audit log file", "error", err)
+		w.log.Error("Failed to close audit log file", "error", err)
 	}
 	w.currentFile = nil
 	w.currentPath = ""
@@ -223,19 +228,6 @@ func (w *FileWriter) claimFile(path, dest string) error {
 		w.closeCurrent()
 	}
 	return os.Rename(path, dest)
-}
-
-// rotateFile closes the current file and prepares for a new one.
-func (w *FileWriter) rotateFile() error {
-	if w.currentFile != nil {
-		if err := w.currentFile.Close(); err != nil {
-			return fmt.Errorf("failed to close audit log file: %w", err)
-		}
-		w.currentFile = nil
-		w.currentPath = ""
-		w.currentSize = 0
-	}
-	return nil
 }
 
 // Shutdown flushes all pending events and closes the file.
