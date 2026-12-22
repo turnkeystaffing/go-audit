@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -341,7 +342,7 @@ func (w *HTTPWriter) doRequest(ctx context.Context, body []byte, token string, e
 	}
 
 	// Non-2xx responses
-	statusErr := &statusError{code: resp.StatusCode}
+	statusErr := &statusError{code: resp.StatusCode, rejected: rejectedByService(resp, respBody)}
 
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests:
@@ -455,17 +456,40 @@ func (w *HTTPWriter) Name() string {
 	return "http"
 }
 
-// retryableError wraps an error that indicates a transient failure eligible for retry.
-// statusError is a non-2xx answer from the batch endpoint. The FileReplayer reads the code to
-// tell a batch the audit service rejects (a failure of the file) from a failure of the path.
+// statusError is any answer from the batch endpoint other than 202. rejected is set only when
+// the audit service itself rejected the batch as invalid (see rejectedByService), which the
+// FileReplayer counts against the file; every other status is a failure of the path.
 type statusError struct {
-	code int
+	code     int
+	rejected bool
 }
 
 func (e *statusError) Error() string {
 	return fmt.Sprintf("http writer: delivery failed with status %d", e.code)
 }
 
+// rejectsBatch reports whether the audit service rejected the batch as invalid.
+func (e *statusError) rejectsBatch() bool { return e.rejected }
+
+// rejectedByService reports whether a response is the audit service rejecting the batch's
+// content: 400 or 422 with its JSON error body ({"error": "<code>", ...}, written by its
+// SendError). A 404/405/410 from a misrouted route, a 413 from a body limit, or a proxy's HTML
+// error page is not: those say nothing about the events.
+func rejectedByService(resp *http.Response, body []byte) bool {
+	if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		return false
+	}
+	var serviceError struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal(body, &serviceError) == nil && serviceError.Error != ""
+}
+
+// retryableError wraps an error that indicates a transient failure eligible for retry.
 type retryableError struct {
 	err        error
 	retryAfter time.Duration // non-zero if server provided Retry-After
