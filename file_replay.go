@@ -245,16 +245,16 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 			return withStuck(ctx.Err(), stuck)
 		}
 
-		// A file that can't be claimed (a rename refused by the file system: permissions,
-		// name length) is skipped for this run, not counted: the failure is the
-		// environment's, not the file's, and the writer reuses the unclaimed name. Its
+		// A file that can't be claimed (its age can't be read, or the file system refuses the
+		// rename: permissions, name length) is skipped for this run, not counted: the failure is
+		// the environment's, not the file's, and the writer reuses the unclaimed name. Its
 		// events stay on disk and the claim is tried again on the next run; the files
 		// after it are still replayed. The run returns an error (one for all stuck files),
 		// so the loop backs off.
 		name, err := fr.takeFile(scanned)
 		switch {
 		case errors.Is(err, errActiveFile):
-			fr.log.Debug("file replayer: skipping active file", "file", scanned)
+			fr.log.Debug("file replayer: skipping active file", "file", scanned, "reason", err)
 			continue
 		case errors.Is(err, fs.ErrNotExist):
 			continue // gone since the scan
@@ -523,39 +523,50 @@ func claimedReplayName(name string) string {
 // or someone copying a file back into the directory, may still be writing to a younger one.
 const activeFileAge = 60 * time.Second
 
-// errActiveFile says a file was modified within activeFileAge.
+// errActiveFile says a file was modified within activeFileAge, or is dated in the future (the
+// clock was ahead): then it waits until the clock catches up.
 var errActiveFile = errors.New("file is active")
 
-// takeFile claims a file found by the scan and returns its claimed name (its own name when it
-// was claimed before). The file's age is read here, not at the scan: the writer may have
-// written to it again while the run replayed the files before it. So a file is activeFileAge
-// old when it is claimed, bar a batch written between this check and the claim, and one left
-// by a crash isn't skipped as active on the next run (AIN-347 AC-26).
-func (fr *FileReplayer) takeFile(name string) (string, error) {
-	path := filepath.Join(fr.directory, name)
+// checkIdle returns errActiveFile when path was modified less than minAge ago.
+func checkIdle(path string, minAge time.Duration) error {
 	info, err := os.Lstat(path)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if time.Since(info.ModTime()) < activeFileAge {
-		return "", errActiveFile
+	if time.Since(info.ModTime()) < minAge {
+		return fmt.Errorf("%w: modified %s", errActiveFile, info.ModTime().Format(time.RFC3339))
 	}
-	if isClaimedReplayFile(name) {
-		return name, nil
-	}
-	claimed := claimedReplayName(name)
-	if err := fr.claimFile(path, filepath.Join(fr.directory, claimed)); err != nil {
-		return "", err
-	}
-	return claimed, nil
+	return nil
 }
 
-// claimFile renames path to dest, through the FileWriter when one is wired.
-func (fr *FileReplayer) claimFile(path, dest string) error {
-	if fr.writer != nil {
-		return fr.writer.claimFile(path, dest)
+// claimIdleFile renames path to dest when it is idle (checkIdle).
+func claimIdleFile(path, dest string, minAge time.Duration) error {
+	if err := checkIdle(path, minAge); err != nil {
+		return err
 	}
 	return os.Rename(path, dest)
+}
+
+// takeFile claims a file found by the scan and returns its claimed name (its own name when it
+// was claimed before). The file's age is read at the claim, under the writer's lock, not at the
+// scan: the writer may have written to it again while the run replayed the files before it. So a
+// claimed file is activeFileAge old, and one left by a crash isn't skipped as active on the next
+// run (AIN-347 AC-26).
+func (fr *FileReplayer) takeFile(name string) (string, error) {
+	path := filepath.Join(fr.directory, name)
+	if isClaimedReplayFile(name) {
+		return name, checkIdle(path, activeFileAge)
+	}
+	claimed := claimedReplayName(name)
+	return claimed, fr.claimFile(path, filepath.Join(fr.directory, claimed))
+}
+
+// claimFile claims path as dest, through the FileWriter when one is wired.
+func (fr *FileReplayer) claimFile(path, dest string) error {
+	if fr.writer != nil {
+		return fr.writer.claimFile(path, dest, activeFileAge)
+	}
+	return claimIdleFile(path, dest, activeFileAge)
 }
 
 // moveToFailed moves a file to a .failed subdirectory for poison pill quarantine.

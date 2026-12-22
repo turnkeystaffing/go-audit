@@ -203,19 +203,23 @@ func (w *FileWriter) closeCurrent() {
 	w.currentSize = 0
 }
 
-// claimFile renames path to dest for a FileReplayer. When path is the file this writer has
-// open, the writer closes it first, under its lock, so no batch can be written into dest
-// after the replayer has read it; the next batch opens a new file at path (AIN-347 AC-26).
-// The file is recognised by its name (both use one directory), not by a file system check,
-// which could fail and leave dest open here; closing it needlessly only means a reopen.
-func (w *FileWriter) claimFile(path, dest string) error {
+// claimFile claims path for a FileReplayer (see claimIdleFile). When path is the file this writer
+// has open, the writer closes it, all under its lock, so no batch can be written into dest after
+// the replayer has read it; the next batch opens a new file at path (AIN-347 AC-26). It is closed
+// after the rename: a failed claim leaves the writer its open file. The file is recognised by its
+// name (both use one directory), not by a file system check, which could fail and leave dest open
+// here; closing it needlessly only means a reopen.
+func (w *FileWriter) claimFile(path, dest string, minAge time.Duration) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	if err := claimIdleFile(path, dest, minAge); err != nil {
+		return err
+	}
 	if w.currentFile != nil && filepath.Base(path) == filepath.Base(w.currentPath) {
 		w.closeCurrent()
 	}
-	return os.Rename(path, dest)
+	return nil
 }
 
 // Shutdown flushes all pending events and closes the file.

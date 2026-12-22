@@ -48,11 +48,16 @@ func writerFile(t *testing.T, fw *FileWriter) string {
 	return fw.currentPath
 }
 
-// ageFile moves a file's modification time past the replayer's 60 s active-file guard.
+// ageFile moves a file's modification time just past the replayer's 60 s active-file guard.
 func ageFile(t *testing.T, path string) {
 	t.Helper()
-	old := time.Now().Add(-2 * time.Minute)
-	require.NoError(t, os.Chtimes(path, old, old))
+	setFileAge(t, path, 70*time.Second)
+}
+
+func setFileAge(t *testing.T, path string, age time.Duration) {
+	t.Helper()
+	modified := time.Now().Add(-age)
+	require.NoError(t, os.Chtimes(path, modified, modified))
 }
 
 // eventIDsInFile returns the ids of the events stored in a JSONL file.
@@ -207,8 +212,42 @@ func TestFileWriter_ClaimWhenPathCannotBeChecked_ClosesItsFile(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorIs(t, err, os.ErrNotExist)
 
-	require.NoError(t, fw.claimFile(path, path+".claimed"))
+	require.NoError(t, fw.claimFile(path, path+".claimed", 0))
 	assert.Nil(t, fw.currentFile, "the writer can't write into the claimed file")
+}
+
+// A claim that fails leaves the writer's file open: closing it first would lose the next batch
+// when the file can't be opened again.
+func TestFileWriter_ClaimFails_KeepsItsFileOpen(t *testing.T) {
+	dir := t.TempDir()
+	fw := newClaimTestWriter(t, dir)
+	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+	open := fw.currentFile
+
+	path := writerFile(t, fw)
+	require.Error(t, fw.claimFile(path, filepath.Join(dir, "missing", "claimed.jsonl"), 0))
+	assert.Same(t, open, fw.currentFile)
+}
+
+// The file's age is read under the writer's lock: a claim that waited for a batch sees the file
+// that batch wrote to as active.
+func TestFileWriter_ClaimWaitsForABatch_FileIsActiveAgain(t *testing.T) {
+	dir := t.TempDir()
+	fw := newClaimTestWriter(t, dir)
+	require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+	path := writerFile(t, fw)
+	ageFile(t, path)
+
+	fw.mu.Lock() // a batch is being written
+	claim := make(chan error, 1)
+	go func() { claim <- fw.claimFile(path, path+".claimed", activeFileAge) }()
+	time.Sleep(20 * time.Millisecond) // let the claim reach the lock
+	_, err := fw.currentFile.WriteString("\n")
+	fw.mu.Unlock()
+	require.NoError(t, err)
+
+	require.ErrorIs(t, <-claim, errActiveFile)
+	assert.FileExists(t, path)
 }
 
 // A claim waits for the batch being written: with a producer writing until enough claims were
@@ -238,7 +277,7 @@ func TestFileWriter_ClaimsWhileWriting_NoEventLost(t *testing.T) {
 	claimAll := func() {
 		for _, name := range jsonlFiles(t, dir) {
 			dest := filepath.Join(dir, claimedReplayName(name))
-			require.NoError(t, fw.claimFile(filepath.Join(dir, name), dest))
+			require.NoError(t, fw.claimFile(filepath.Join(dir, name), dest, 0))
 			claims.Add(1)
 			claimed = append(claimed, eventIDsInFile(t, dest)...)
 			require.NoError(t, os.Remove(dest))
@@ -324,11 +363,49 @@ func TestFileReplay_RecentFile_Skipped(t *testing.T) {
 			srv := newTestAuditServer(t)
 			fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
 			fr.writer = newClaimTestWriter(t, dir)
-			writeTestJSONL(t, dir, file, []FinalAuditEvent{makeTestFinalEvent()}) // modified just now
+			logs := &syncBuffer{}
+			fr.log = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			writeTestJSONL(t, dir, file, []FinalAuditEvent{makeTestFinalEvent()})
 
+			for _, age := range []time.Duration{50 * time.Second, -48 * time.Hour} { // -48 h: the clock was ahead
+				setFileAge(t, filepath.Join(dir, file), age)
+				info, err := os.Stat(filepath.Join(dir, file))
+				require.NoError(t, err)
+				require.NoError(t, fr.replayFiles(context.Background()))
+				assert.Empty(t, receivedIDs(srv))
+				assert.Equal(t, []string{file}, jsonlFiles(t, dir))
+				assert.Contains(t, logs.String(), "file is active: modified "+info.ModTime().Format(time.RFC3339), "the log shows why")
+			}
+		})
+	}
+}
+
+// A file whose age can't be read (a directory that can be listed but not searched) is stuck, not
+// gone or active: the run returns an error, so the loop backs off, and the file isn't counted.
+func TestFileReplay_AgeCannotBeRead_StuckNotCounted(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can search a directory with mode 400")
+	}
+	for _, file := range []string{"audit-2026-01-01.jsonl", "audit-2026-01-01.replay-1700000000000000000.jsonl"} {
+		t.Run(file, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			srv := newTestAuditServer(t)
+			fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+			fr.writer = newClaimTestWriter(t, dir)
+			event := makeTestFinalEvent()
+			writeTestJSONL(t, dir, file, []FinalAuditEvent{event})
+			ageFile(t, filepath.Join(dir, file))
+
+			require.NoError(t, os.Chmod(dir, 0o400))
+			err := fr.replayFiles(context.Background())
+			require.ErrorIs(t, err, os.ErrPermission)
+			assert.Contains(t, err.Error(), "file replayer: 1 file(s) could not be replayed this run, first: claim file: ")
+			assert.Empty(t, fr.fileRetries)
+
+			require.NoError(t, os.Chmod(dir, 0o700))
 			require.NoError(t, fr.replayFiles(context.Background()))
-			assert.Empty(t, receivedIDs(srv))
-			assert.Equal(t, []string{file}, jsonlFiles(t, dir))
+			assert.Equal(t, []string{event.ID.String()}, receivedIDs(srv))
 		})
 	}
 }
@@ -463,7 +540,7 @@ func TestFileWriter_ClaimOtherFile_KeepsItsOwnFileOpen(t *testing.T) {
 	fw.mu.Unlock()
 
 	writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{makeTestFinalEvent()})
-	require.NoError(t, fw.claimFile(filepath.Join(dir, "audit-2026-01-01.jsonl"), filepath.Join(dir, "audit-2026-01-01.replay-1.jsonl")))
+	require.NoError(t, fw.claimFile(filepath.Join(dir, "audit-2026-01-01.jsonl"), filepath.Join(dir, "audit-2026-01-01.replay-1.jsonl"), 0))
 
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
