@@ -41,8 +41,15 @@ func newTestAuditServer(t *testing.T) *testAuditServer {
 	return newTestAuditServerAt(t, "/health/live")
 }
 
-// rejectBatch answers as the audit service does when it rejects a batch as invalid
-// (get-native-platform httputil SendError: JSON with an "error" code).
+// rejectBatch answers with the audit service's JSON error (get-native-platform httputil
+// SendError), as it does for a batch over its max_batch_size.
+// writePoisonJSONL writes a file the replayer can't read: one line over maxReplayLineSize. That
+// is the only failure counted against a file (no HTTP answer is, see FileReplayer).
+func writePoisonJSONL(t *testing.T, dir, name string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("x", maxReplayLineSize+1)+"\n"), 0o600))
+}
+
 func rejectBatch(w http.ResponseWriter, status int) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -744,18 +751,13 @@ func retriesOf(fr *FileReplayer, stem string) int {
 
 func TestFileReplayer_ReplayFiles_PoisonPillMovesToFailed(t *testing.T) {
 	srv := newTestAuditServer(t)
-	// Always rejected as invalid (a failure of the file, so it counts toward quarantine)
-	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) {
-		rejectBatch(w, http.StatusBadRequest)
-	}
-
 	hw := newTestHTTPWriter(t, srv.server.URL)
 	dir := t.TempDir()
 	fr := newTestFileReplayer(t, dir, hw)
 	fr.maxFileRetries = 2 // Low threshold for test
 
-	event := makeTestFinalEvent()
-	writeTestJSONL(t, dir, "audit-poison.jsonl", []FinalAuditEvent{event})
+	// A file the replayer can't read: a failure of the file, so it counts toward quarantine
+	writePoisonJSONL(t, dir, "audit-poison.jsonl")
 	oldTime := time.Now().Add(-2 * time.Minute)
 	require.NoError(t, os.Chtimes(filepath.Join(dir, "audit-poison.jsonl"), oldTime, oldTime))
 
@@ -1061,8 +1063,8 @@ func TestFileReplayer_PoisonPillContinuesProcessingSubsequentFiles(t *testing.T)
 				return
 			}
 		}
-		// Poison file — always rejected as invalid (400)
-		rejectBatch(w, http.StatusBadRequest)
+		// Anything else (the poison file is never sent: it can't be read)
+		w.WriteHeader(http.StatusInternalServerError)
 	}
 
 	hw := newTestHTTPWriter(t, srv.server.URL)
@@ -1073,7 +1075,8 @@ func TestFileReplayer_PoisonPillContinuesProcessingSubsequentFiles(t *testing.T)
 	// Poison file (first alphabetically)
 	poisonEvent := makeTestFinalEvent()
 	poisonEvent.ContextData["poison"] = true
-	writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{poisonEvent})
+	_ = poisonEvent
+	writePoisonJSONL(t, dir, "audit-2026-01-01.jsonl") // unreadable: never sent
 
 	// Good file (second alphabetically)
 	goodEvent := makeTestFinalEvent()
@@ -1084,9 +1087,9 @@ func TestFileReplayer_PoisonPillContinuesProcessingSubsequentFiles(t *testing.T)
 	require.NoError(t, os.Chtimes(filepath.Join(dir, "audit-2026-01-01.jsonl"), oldTime, oldTime))
 	require.NoError(t, os.Chtimes(filepath.Join(dir, "audit-2026-01-02.jsonl"), oldTime, oldTime))
 
-	// Attempt 1 — poison file rejected and counted; the run goes on to the good file
+	// Attempt 1 — poison file can't be read and is counted; the run goes on to the good file
 	err := fr.replayFiles(context.Background())
-	assert.Error(t, err, "the run reports the rejected file")
+	assert.Error(t, err, "the run reports the unreadable file")
 	assert.Equal(t, 1, retriesOf(fr, "audit-2026-01-01"))
 
 	// Attempt 2 — poison file exceeds max retries, moved to .failed
