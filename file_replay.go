@@ -217,6 +217,10 @@ func (fr *FileReplayer) runLoop(ctx context.Context) {
 
 		// Service healthy — attempt replay
 		if err := fr.replayFiles(ctx); err != nil {
+			if errors.Is(err, errReplayStopped) {
+				fr.log.Info("file replayer: stop signal received during a replay")
+				return
+			}
 			attempt++
 			if fr.progressed {
 				attempt = 0 // the audit service takes batches: don't wait longer each time
@@ -262,9 +266,9 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 
 	var stuck stuckFiles // files this run couldn't replay and went past
 	for _, scanned := range files {
-		// Check context before processing each file
-		if ctx.Err() != nil {
-			return withStuck(ctx.Err(), stuck)
+		// Check for a shutdown or a canceled context before processing each file
+		if err := fr.stopped(ctx); err != nil {
+			return withStuck(err, stuck)
 		}
 
 		// A file that can't be claimed (its age can't be read, or the file system refuses the
@@ -331,7 +335,9 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 				stuck.add(err)
 				continue
 			}
-			fr.logReplayFailure(name, err, false)
+			if !errors.Is(err, errReplayStopped) {
+				fr.logReplayFailure(name, err, false)
+			}
 			return withStuck(err, stuck)
 		}
 
@@ -510,6 +516,19 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 	return nil
 }
 
+// errReplayStopped ends a run at a Shutdown. The file stays on disk for the next start.
+var errReplayStopped = errors.New("replay stopped")
+
+// stopped returns errReplayStopped after a Shutdown, or the context's error.
+func (fr *FileReplayer) stopped(ctx context.Context) error {
+	select {
+	case <-fr.stopCh:
+		return errReplayStopped
+	default:
+		return ctx.Err()
+	}
+}
+
 // sendBatch sends one batch, at least batchPause after the answer to the one before it. It makes
 // one request: a batch that fails is tried again on the next run, since quick retries would take
 // the rate limit from live events (AIN-356).
@@ -517,12 +536,13 @@ func (fr *FileReplayer) sendBatch(ctx context.Context, batch []FinalAuditEvent) 
 	if !fr.lastAnswerAt.IsZero() {
 		if pause := fr.batchPause - fr.now().Sub(fr.lastAnswerAt); pause > 0 {
 			select {
+			case <-fr.stopCh:
 			case <-ctx.Done():
 			case <-fr.after(pause):
 			}
 		}
 	}
-	if err := ctx.Err(); err != nil {
+	if err := fr.stopped(ctx); err != nil {
 		return err
 	}
 
@@ -672,7 +692,8 @@ func (fr *FileReplayer) moveToFailed(filePath string) error {
 	return os.Rename(filePath, dest) // a claimed file: the writer never writes to it
 }
 
-// Shutdown gracefully stops the FileReplayer, waiting for in-progress replay to complete.
+// Shutdown gracefully stops the FileReplayer. A replay in progress stops after the request it is
+// sending; its file stays on disk and is sent from the top at the next start (AIN-356).
 // Uses CompareAndSwap for idempotent shutdown (same pattern as AuditRouter.Shutdown).
 func (fr *FileReplayer) Shutdown(ctx context.Context) error {
 	if !fr.running.CompareAndSwap(true, false) {

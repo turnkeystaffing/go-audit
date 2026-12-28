@@ -61,9 +61,9 @@ type limitedAuditServer struct {
 	*testAuditServer
 	clock   *replayClock
 	limit   int
-	latency time.Duration      // how long an answer takes on the clock
-	answer  func(n int) int    // status for the n-th request (from 1); nil or 0: 202
-	onBatch func(b *sentBatch) // called before the answer
+	latency time.Duration   // how long an answer takes on the clock
+	answer  func(n int) int // status for the n-th request (from 1); nil or 0: 202
+	onBatch func()          // called before the answer
 
 	batchMu sync.Mutex
 	batches []sentBatch
@@ -112,7 +112,7 @@ func (s *limitedAuditServer) handleBatch(w http.ResponseWriter, r *http.Request)
 	s.batchMu.Unlock()
 
 	if s.onBatch != nil {
-		s.onBatch(&b)
+		s.onBatch()
 	}
 	s.clock.advance(s.latency)
 	w.WriteHeader(b.status)
@@ -367,4 +367,146 @@ func TestFileReplay_WaitAfterAFailedRun_StartsOverAfterProgress(t *testing.T) {
 		30 * time.Second, // starts over
 		60 * time.Second, // no progress: doubled
 	}, waits)
+}
+
+// AC-5: a shutdown lets the request in flight finish and sends nothing after it.
+func TestFileReplay_ShutdownDuringARequest_StopsAfterItAndKeepsTheFile(t *testing.T) {
+	dir := t.TempDir()
+	srv := newLimitedAuditServer(t, newReplayClock(), 0)
+	fr := newPacedReplayer(t, dir, srv)
+	fr.batchSize = 1
+	ids := writeAgedEvents(t, dir, "audit-2026-01-01.jsonl", 20)
+
+	stopReplayDuringBatch(t, fr, srv, 2)
+	assert.Equal(t, ids[:2], sentIDs(srv.sent(), accepted), "the request in flight was the last one")
+	assert.Len(t, jsonlFiles(t, dir), 1, "kept for the next start")
+	assert.Empty(t, fr.fileRetries, "not counted")
+}
+
+// A file whose last batch was in flight is complete: it is deleted, and the next file is not
+// touched.
+func TestFileReplay_ShutdownDuringTheLastBatch_NextFileUntouched(t *testing.T) {
+	dir := t.TempDir()
+	srv := newLimitedAuditServer(t, newReplayClock(), 0)
+	fr := newPacedReplayer(t, dir, srv)
+	ids := writeAgedEvents(t, dir, "audit-2026-01-01.jsonl", 3)
+	writeAgedEvents(t, dir, "audit-2026-01-02.jsonl", 3)
+
+	stopReplayDuringBatch(t, fr, srv, 1)
+	assert.Equal(t, ids, sentIDs(srv.sent(), accepted))
+	assert.Equal(t, []string{"audit-2026-01-02.jsonl"}, jsonlFiles(t, dir))
+}
+
+// stopReplayDuringBatch starts fr and shuts it down while the audit service answers batch n.
+func stopReplayDuringBatch(t *testing.T, fr *FileReplayer, srv *limitedAuditServer, n int) {
+	t.Helper()
+	reached, release := make(chan struct{}), make(chan struct{})
+	count := 0
+	srv.onBatch = func() {
+		if count++; count == n {
+			close(reached)
+			<-release
+		}
+	}
+	require.NoError(t, fr.Start(context.Background()))
+	<-reached
+	stopped := make(chan error, 1)
+	go func() { stopped <- fr.Shutdown(context.Background()) }()
+	<-fr.stopCh
+	close(release)
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the replayer didn't stop")
+	}
+	srv.onBatch = nil
+}
+
+// pausedReplay makes fr hang in the pause before its second batch. It returns a channel that is
+// closed once fr is there, and a function that ends the pause.
+func pausedReplay(fr *FileReplayer) (paused <-chan struct{}, resume func()) {
+	inPause, timer := make(chan struct{}), make(chan time.Time)
+	var once, resumeOnce sync.Once
+	wait := fr.after
+	fr.after = func(d time.Duration) <-chan time.Time {
+		if d > fr.batchPause {
+			return wait(d) // the wait between two runs
+		}
+		once.Do(func() { close(inPause) })
+		return timer
+	}
+	return inPause, func() { resumeOnce.Do(func() { close(timer) }) }
+}
+
+// AC-5: a shutdown doesn't wait for the pause between two batches.
+func TestFileReplay_ShutdownDuringThePause_StopsAtOnce(t *testing.T) {
+	dir := t.TempDir()
+	srv := newLimitedAuditServer(t, newReplayClock(), 0)
+	fr := newPacedReplayer(t, dir, srv)
+	logs := &syncBuffer{}
+	fr.log = bufTestLogger(logs)
+	fr.batchSize = 1
+	ids := writeAgedEvents(t, dir, "audit-2026-01-01.jsonl", 3)
+	paused, _ := pausedReplay(fr) // the pause never ends
+
+	require.NoError(t, fr.Start(context.Background()))
+	<-paused
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, fr.Shutdown(ctx))
+	assert.Equal(t, ids[:1], sentIDs(srv.sent(), accepted))
+	assert.Len(t, jsonlFiles(t, dir), 1)
+	assert.NotContains(t, logs.String(), "level=WARN", "a shutdown is not a failed replay")
+}
+
+// AC-3: a new replayer has no position, so it sends the whole file; the audit service stores the
+// repeated events once.
+func TestFileReplay_RestartInsideAFile_WholeFileSentAndDeleted(t *testing.T) {
+	dir := t.TempDir()
+	srv := newLimitedAuditServer(t, newReplayClock(), 0)
+	before := newPacedReplayer(t, dir, srv)
+	before.batchSize = 2
+	ids := writeAgedEvents(t, dir, "audit-2026-01-01.jsonl", 9)
+	stopReplayDuringBatch(t, before, srv, 2)
+	sentBefore := len(srv.sent())
+	require.Equal(t, 4, srv.storedCount())
+
+	after := newPacedReplayer(t, dir, srv)
+	after.batchSize = 2
+	require.NoError(t, after.Start(context.Background()))
+	t.Cleanup(func() { _ = after.Shutdown(context.Background()) })
+	require.Eventually(t, func() bool { return len(jsonlFiles(t, dir)) == 0 }, 5*time.Second, time.Millisecond)
+	assert.Equal(t, ids, sentIDs(srv.sent()[sentBefore:], accepted), "sent from the top, no event missing")
+	assert.Equal(t, len(ids), srv.storedCount(), "each stored once")
+}
+
+// AC-7: live events don't wait for the replay, here while it pauses inside a file.
+func TestFileReplay_LiveEventDuringAReplay_SentAtOnce(t *testing.T) {
+	srv := newLimitedAuditServer(t, newReplayClock(), 0)
+	cfg := testProducerRouterConfig(t)
+	cfg.HTTP.BaseURL = srv.server.URL
+	cfg.RouterConfig = DefaultConfig()
+	cfg.RouterConfig.FlushInterval = 50 * time.Millisecond
+	pr, err := NewProducerRouter(cfg, bufTestLogger(&syncBuffer{}))
+	require.NoError(t, err)
+	useClock(pr.Replayer, srv.clock)
+	pr.Replayer.batchSize = 1
+	ids := writeAgedEvents(t, cfg.FileDir, "audit-2026-01-01.jsonl", 3)
+	paused, resume := pausedReplay(pr.Replayer)
+
+	require.NoError(t, pr.Router.Start(context.Background()))
+	require.NoError(t, pr.Replayer.Start(context.Background()))
+	t.Cleanup(func() {
+		_ = pr.Replayer.Shutdown(context.Background())
+		_ = pr.Router.Shutdown(context.Background())
+	})
+	<-paused
+	live := makeTestFinalEvent().AuditEvent
+	require.NoError(t, pr.Router.Log(context.Background(), &live))
+	require.Eventually(t, func() bool { return len(srv.sent()) == 2 }, 5*time.Second, time.Millisecond)
+	assert.Equal(t, []string{ids[0], live.ID.String()}, sentIDs(srv.sent(), accepted), "before the rest of the file")
+
+	resume()
+	require.Eventually(t, func() bool { return srv.storedCount() == 4 }, 5*time.Second, time.Millisecond, "the replay goes on")
 }
