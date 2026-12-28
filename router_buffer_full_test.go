@@ -448,7 +448,8 @@ func (c latePushRedis) LPush(ctx context.Context, key string, values ...interfac
 func TestRedisQueueWriter_PushStoredAfterTheLimit_ExpirySet(t *testing.T) {
 	redis := latePushRedis{newExpireRecorder()}
 	cfg := DefaultRedisQueueWriterConfig()
-	w, err := NewRedisQueueWriter(withTestService(cfg), redis, bufTestLogger(&syncBuffer{}))
+	logs := &syncBuffer{}
+	w, err := NewRedisQueueWriter(withTestService(cfg), redis, bufTestLogger(logs))
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
@@ -458,6 +459,7 @@ func TestRedisQueueWriter_PushStoredAfterTheLimit_ExpirySet(t *testing.T) {
 	left := redis.deadlineFor("EXPIRE")
 	assert.Positive(t, left, "go-redis doesn't send a command whose context has ended")
 	assert.LessOrEqual(t, left, queueTTLTimeout)
+	assert.NotContains(t, logs.String(), "failed to set queue TTL")
 }
 
 // deadlineWriter is a custom writer that notes whether it was given a time limit.
