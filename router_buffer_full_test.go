@@ -89,7 +89,8 @@ func TestLog_BufferFullAndAuditServiceHangs_WrittenToTheFallbackWithoutWaiting(t
 			cfg.RedisClient = tc.redis
 			cfg.RouterConfig = DefaultConfig()
 			cfg.RouterConfig.BufferSize, cfg.RouterConfig.BatchSize = 100, 10
-			pr, err := NewProducerRouter(cfg, slog.New(slog.NewTextHandler(os.Stdout, nil)))
+			logs := &syncBuffer{}
+			pr, err := NewProducerRouter(cfg, bufTestLogger(logs))
 			require.NoError(t, err)
 			require.NoError(t, pr.Router.Start(context.Background()))
 			t.Cleanup(func() {
@@ -107,6 +108,7 @@ func TestLog_BufferFullAndAuditServiceHangs_WrittenToTheFallbackWithoutWaiting(t
 			assert.Equal(t, []uuid.UUID{event.ID}, tc.written(t, cfg.FileDir))
 			assert.Empty(t, requests, "no request for it to the audit service")
 			assert.Equal(t, received+1, pr.Router.metrics.EventsReceived.Load(), "counted once")
+			assert.NotContains(t, logs.String(), "failed to enrich event")
 		})
 	}
 }
