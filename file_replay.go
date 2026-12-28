@@ -527,7 +527,8 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 }
 
 // removeSent removes a file whose events are all sent, unless it is no longer the file that was
-// read: then its events may be new ones, and the next run sends it from the top.
+// read: then its events may be new ones, and the next run sends it from the top. A change in the
+// instant between the check and the removal is not seen.
 func (fr *FileReplayer) removeSent(filePath string, pos replayPosition) error {
 	info, err := os.Stat(filePath)
 	if err != nil {
@@ -726,8 +727,9 @@ func (fr *FileReplayer) moveToFailed(filePath string) error {
 }
 
 // Shutdown gracefully stops the FileReplayer. A replay in progress stops after the request it is
-// sending; its file stays on disk for the next start (AIN-356). A new process sends it from the
-// top, the same FileReplayer started again continues at its position.
+// sending. Its file stays on disk for the next start, unless that request completed it (AIN-356).
+// A new process sends the file from the top; the same FileReplayer, started again after a
+// Shutdown that returned nil, continues at its position.
 // Uses CompareAndSwap for idempotent shutdown (same pattern as AuditRouter.Shutdown).
 func (fr *FileReplayer) Shutdown(ctx context.Context) error {
 	if !fr.running.CompareAndSwap(true, false) {

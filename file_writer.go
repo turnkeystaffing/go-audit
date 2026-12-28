@@ -57,6 +57,13 @@ func NewFileWriter(directory, rotation string, maxSize int64, log *slog.Logger) 
 // WriteBatch writes audit events to file with rotation.
 // This is a non-critical writer - always returns nil and logs errors internally.
 func (w *FileWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) error {
+	_ = w.writeBatch(ctx, events)
+	return nil
+}
+
+// writeBatch is WriteBatch with the outcome: it returns the first error of an event that may not
+// be on disk. The router needs it when the file is an event's last place (see logBufferFull).
+func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) error {
 	if len(events) == 0 {
 		return nil
 	}
@@ -66,13 +73,19 @@ func (w *FileWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 
 	start := time.Now()
 	successCount := 0
+	var firstErr error
+	failed := func(err error) {
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
 
 	// Ensure file is open and check rotation
 	if err := w.ensureFile(); err != nil {
 		w.invalidateHealthCache()
 		w.log.Error("Failed to ensure audit log file",
 			"error", err)
-		return nil // Non-critical writer - return nil
+		return fmt.Errorf("file writer: open file: %w", err)
 	}
 
 	for _, event := range events {
@@ -81,6 +94,7 @@ func (w *FileWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 			w.log.Error("Failed to marshal audit event to JSON",
 				"error", err,
 				"event_id", event.ID)
+			failed(fmt.Errorf("file writer: marshal event: %w", err))
 			continue
 		}
 
@@ -92,6 +106,7 @@ func (w *FileWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 			w.log.Error("Failed to write audit event to file",
 				"error", err,
 				"event_id", event.ID)
+			failed(fmt.Errorf("file writer: write event: %w", err))
 			continue
 		}
 
@@ -115,6 +130,7 @@ func (w *FileWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 		if err := w.currentFile.Sync(); err != nil {
 			w.log.Error("Failed to sync audit log file",
 				"error", err)
+			failed(fmt.Errorf("file writer: sync file: %w", err))
 		}
 	}
 
@@ -123,8 +139,7 @@ func (w *FileWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 		"success_count", successCount,
 		"duration_ms", time.Since(start).Milliseconds())
 
-	// Non-critical writer - always return nil
-	return nil
+	return firstErr
 }
 
 // ensureFile opens the current log file or creates a new one.

@@ -460,12 +460,14 @@ func waitFor(t *testing.T, ch <-chan struct{}, what string) {
 // stopReplayDuringBatch starts fr and shuts it down while the audit service answers batch n.
 func stopReplayDuringBatch(t *testing.T, fr *FileReplayer, srv *limitedAuditServer, n int) {
 	t.Helper()
-	reached, release := make(chan struct{}), make(chan struct{})
+	reached, answer := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(answer) })
+	t.Cleanup(release) // before the server closes, which waits for its handlers
 	count := 0
 	srv.onBatch = func() {
 		if count++; count == n {
 			close(reached)
-			<-release
+			<-answer
 		}
 	}
 	require.NoError(t, fr.Start(context.Background()))
@@ -473,7 +475,7 @@ func stopReplayDuringBatch(t *testing.T, fr *FileReplayer, srv *limitedAuditServ
 	stopped := make(chan error, 1)
 	go func() { stopped <- fr.Shutdown(context.Background()) }()
 	waitFor(t, fr.stopCh, "shutdown started")
-	close(release)
+	release()
 	select {
 	case err := <-stopped:
 		require.NoError(t, err)
