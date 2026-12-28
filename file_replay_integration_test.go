@@ -322,7 +322,7 @@ func TestFileReplayer_Integration_LargeFilesThroughProducerRouter(t *testing.T) 
 	dir := t.TempDir()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	pr, err := NewProducerRouter(ProducerRouterConfig{
-		HTTP:          HTTPWriterConfig{BaseURL: srv.server.URL, ServiceName: "integration-test", MaxRetries: 3},
+		HTTP:          HTTPWriterConfig{BaseURL: srv.audit.server.URL, ServiceName: "integration-test", MaxRetries: 3},
 		TokenProvider: NewMockTokenProvider("test-token"),
 		FileDir:       dir,
 	}, log)

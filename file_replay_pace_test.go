@@ -58,7 +58,7 @@ type sentBatch struct {
 // over limit within 60 s (0: no limit), like the audit service's batch_rate_limit_per_minute. It
 // stores an event once however often it arrives (AIN-349).
 type limitedAuditServer struct {
-	*testAuditServer
+	audit   *testAuditServer // health probe and transport; it doesn't see the batches
 	clock   *replayClock
 	limit   int
 	latency time.Duration   // how long an answer takes on the clock
@@ -72,8 +72,8 @@ type limitedAuditServer struct {
 
 func newLimitedAuditServer(t *testing.T, clock *replayClock, limit int) *limitedAuditServer {
 	t.Helper()
-	s := &limitedAuditServer{testAuditServer: newTestAuditServer(t), clock: clock, limit: limit, stored: map[string]bool{}}
-	s.batchHandler = s.handleBatch
+	s := &limitedAuditServer{audit: newTestAuditServer(t), clock: clock, limit: limit, stored: map[string]bool{}}
+	s.audit.batchHandler = s.handleBatch
 	return s
 }
 
@@ -146,7 +146,7 @@ func accepted(b sentBatch) bool { return b.status == http.StatusAccepted }
 // newPacedReplayer has production's intervals and pause, on the controlled clock.
 func newPacedReplayer(t *testing.T, dir string, srv *limitedAuditServer) *FileReplayer {
 	t.Helper()
-	fr, err := NewFileReplayer(DefaultFileReplayConfig(dir), newTestHTTPWriter(t, srv.server.URL), bufTestLogger(&syncBuffer{}))
+	fr, err := NewFileReplayer(DefaultFileReplayConfig(dir), newTestHTTPWriter(t, srv.audit.server.URL), bufTestLogger(&syncBuffer{}))
 	require.NoError(t, err)
 	useClock(fr, srv.clock)
 	return fr
@@ -286,8 +286,58 @@ func TestFileReplay_ContinuesAfterLinesWithoutEvents(t *testing.T) {
 }
 
 // A claimed file someone changed between two runs is sent from the top: the position no longer
-// fits it, and an event sent twice is stored once.
+// fits it, and an event sent twice is stored once. Each case differs in one property only.
 func TestFileReplay_FileChangedBetweenRuns_SentFromTheTop(t *testing.T) {
+	const name = "audit-2026-01-01.replay-1700000000000000000.jsonl"
+	for what, change := range map[string]func(t *testing.T, path string, before os.FileInfo){
+		"time": func(t *testing.T, path string, before os.FileInfo) {
+			other := before.ModTime().Add(-time.Second)
+			require.NoError(t, os.Chtimes(path, other, other))
+		},
+		"size": func(t *testing.T, path string, before os.FileInfo) {
+			f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+			require.NoError(t, err)
+			_, err = f.WriteString("\n")
+			require.NoError(t, err)
+			require.NoError(t, f.Close())
+			require.NoError(t, os.Chtimes(path, before.ModTime(), before.ModTime()))
+		},
+		"another file of the same size and time": func(t *testing.T, path string, before os.FileInfo) {
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			tmp := path + ".tmp"
+			require.NoError(t, os.WriteFile(tmp, data, 0o600))
+			require.NoError(t, os.Chtimes(tmp, before.ModTime(), before.ModTime()))
+			require.NoError(t, os.Rename(tmp, path))
+		},
+	} {
+		t.Run(what, func(t *testing.T) {
+			dir := t.TempDir()
+			srv := newLimitedAuditServer(t, newReplayClock(), 0)
+			srv.answer = func(n int) int {
+				if n == 2 {
+					return http.StatusServiceUnavailable
+				}
+				return 0
+			}
+			fr := newPacedReplayer(t, dir, srv)
+			fr.batchSize = 1
+			ids := writeAgedEvents(t, dir, name, 2)
+			path := filepath.Join(dir, name)
+			before, err := os.Stat(path)
+			require.NoError(t, err)
+
+			require.Error(t, fr.replayFiles(context.Background()))
+			change(t, path, before)
+			require.NoError(t, fr.replayFiles(context.Background()))
+			assert.Equal(t, ids, sentIDs(srv.sent()[2:], accepted), "from the top")
+			assert.Empty(t, jsonlFiles(t, dir))
+		})
+	}
+}
+
+// A partly sent file someone removes takes its position with it at the next run.
+func TestFileReplay_FileRemovedByHand_PositionDropped(t *testing.T) {
 	dir := t.TempDir()
 	srv := newLimitedAuditServer(t, newReplayClock(), 0)
 	srv.answer = func(n int) int {
@@ -300,11 +350,11 @@ func TestFileReplay_FileChangedBetweenRuns_SentFromTheTop(t *testing.T) {
 	fr.batchSize = 1
 	writeAgedEvents(t, dir, "audit-2026-01-01.replay-1700000000000000000.jsonl", 2)
 	require.Error(t, fr.replayFiles(context.Background()))
+	require.Len(t, fr.positions, 1)
 
-	replaced := writeAgedEvents(t, dir, "audit-2026-01-01.replay-1700000000000000000.jsonl", 1)
+	require.NoError(t, os.Remove(filepath.Join(dir, "audit-2026-01-01.replay-1700000000000000000.jsonl")))
 	require.NoError(t, fr.replayFiles(context.Background()))
-	assert.Equal(t, replaced, srv.sent()[2].ids, "not skipped as sent")
-	assert.Empty(t, jsonlFiles(t, dir))
+	assert.Empty(t, fr.positions)
 }
 
 // A file moved to .failed takes its position with it.
@@ -397,6 +447,16 @@ func TestFileReplay_ShutdownDuringTheLastBatch_NextFileUntouched(t *testing.T) {
 	assert.Equal(t, []string{"audit-2026-01-02.jsonl"}, jsonlFiles(t, dir))
 }
 
+// waitFor fails the test when ch isn't closed within 5 s.
+func waitFor(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out: " + what)
+	}
+}
+
 // stopReplayDuringBatch starts fr and shuts it down while the audit service answers batch n.
 func stopReplayDuringBatch(t *testing.T, fr *FileReplayer, srv *limitedAuditServer, n int) {
 	t.Helper()
@@ -409,10 +469,10 @@ func stopReplayDuringBatch(t *testing.T, fr *FileReplayer, srv *limitedAuditServ
 		}
 	}
 	require.NoError(t, fr.Start(context.Background()))
-	<-reached
+	waitFor(t, reached, "batch reached the audit service")
 	stopped := make(chan error, 1)
 	go func() { stopped <- fr.Shutdown(context.Background()) }()
-	<-fr.stopCh
+	waitFor(t, fr.stopCh, "shutdown started")
 	close(release)
 	select {
 	case err := <-stopped:
@@ -451,7 +511,7 @@ func TestFileReplay_ShutdownDuringThePause_StopsAtOnce(t *testing.T) {
 	paused, _ := pausedReplay(fr) // the pause never ends
 
 	require.NoError(t, fr.Start(context.Background()))
-	<-paused
+	waitFor(t, paused, "pause before the second batch")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	require.NoError(t, fr.Shutdown(ctx))
@@ -485,7 +545,7 @@ func TestFileReplay_RestartInsideAFile_WholeFileSentAndDeleted(t *testing.T) {
 func TestFileReplay_LiveEventDuringAReplay_SentAtOnce(t *testing.T) {
 	srv := newLimitedAuditServer(t, newReplayClock(), 0)
 	cfg := testProducerRouterConfig(t)
-	cfg.HTTP.BaseURL = srv.server.URL
+	cfg.HTTP.BaseURL = srv.audit.server.URL
 	cfg.RouterConfig = DefaultConfig()
 	cfg.RouterConfig.FlushInterval = 50 * time.Millisecond
 	pr, err := NewProducerRouter(cfg, bufTestLogger(&syncBuffer{}))
@@ -501,7 +561,7 @@ func TestFileReplay_LiveEventDuringAReplay_SentAtOnce(t *testing.T) {
 		_ = pr.Replayer.Shutdown(context.Background())
 		_ = pr.Router.Shutdown(context.Background())
 	})
-	<-paused
+	waitFor(t, paused, "pause before the second batch")
 	live := makeTestFinalEvent().AuditEvent
 	require.NoError(t, pr.Router.Log(context.Background(), &live))
 	require.Eventually(t, func() bool { return len(srv.sent()) == 2 }, 5*time.Second, time.Millisecond)
@@ -509,4 +569,122 @@ func TestFileReplay_LiveEventDuringAReplay_SentAtOnce(t *testing.T) {
 
 	resume()
 	require.Eventually(t, func() bool { return srv.storedCount() == 4 }, 5*time.Second, time.Millisecond, "the replay goes on")
+}
+
+// A claimed file someone replaced or changed while it was being sent is not the file that was
+// sent: it is kept, and the next run sends it.
+func TestFileReplay_FileChangedDuringTheRun_KeptAndSentNextRun(t *testing.T) {
+	const name = "audit-2026-01-01.replay-1700000000000000000.jsonl"
+	for what, change := range map[string]func(t *testing.T, path string, repaired []byte){
+		"replaced by a rename": func(t *testing.T, path string, repaired []byte) {
+			tmp := path + ".tmp"
+			require.NoError(t, os.WriteFile(tmp, repaired, 0o600))
+			require.NoError(t, os.Rename(tmp, path))
+		},
+		"written in place": func(t *testing.T, path string, repaired []byte) {
+			require.NoError(t, os.WriteFile(path, repaired, 0o600))
+		},
+	} {
+		t.Run(what, func(t *testing.T) {
+			dir := t.TempDir()
+			srv := newLimitedAuditServer(t, newReplayClock(), 0)
+			fr := newPacedReplayer(t, dir, srv)
+			fr.batchSize = 1
+			writeAgedEvents(t, dir, name, 2)
+			spare := t.TempDir()
+			repaired := writeAgedEvents(t, spare, name, 3)
+			data, err := os.ReadFile(filepath.Join(spare, name))
+			require.NoError(t, err)
+			count := 0
+			srv.onBatch = func() {
+				if count++; count == 2 { // the last batch: the file is read to its end
+					change(t, filepath.Join(dir, name), data)
+				}
+			}
+
+			err = fr.replayFiles(context.Background())
+			require.ErrorContains(t, err, "file changed during its replay")
+			require.Equal(t, []string{name}, jsonlFiles(t, dir), "kept")
+			assert.Empty(t, fr.fileRetries, "not counted against the file")
+
+			ageFile(t, filepath.Join(dir, name))
+			sentBefore := len(srv.sent())
+			require.NoError(t, fr.replayFiles(context.Background()))
+			assert.Equal(t, repaired, sentIDs(srv.sent()[sentBefore:], accepted), "sent from the top")
+			assert.Empty(t, jsonlFiles(t, dir))
+		})
+	}
+}
+
+// A sent file is removed without opening it again: it may not be readable any more.
+func TestFileReplay_SentFileUnreadable_StillRemoved(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can remove in a read-only directory")
+	}
+	dir := t.TempDir()
+	srv := newLimitedAuditServer(t, newReplayClock(), 0)
+	fr := newPacedReplayer(t, dir, srv)
+	name := "audit-2026-01-01.replay-1700000000000000000.jsonl"
+	writeAgedEvents(t, dir, name, 2)
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	require.NoError(t, os.Chmod(dir, 0o500))
+	require.ErrorContains(t, fr.replayFiles(context.Background()), "remove file: ")
+
+	require.NoError(t, os.Chmod(dir, 0o700))
+	require.NoError(t, os.Chmod(filepath.Join(dir, name), 0))
+	require.NoError(t, fr.replayFiles(context.Background()))
+	assert.Len(t, srv.sent(), 1, "nothing sent again")
+	assert.Empty(t, jsonlFiles(t, dir))
+}
+
+// A failed batch forces a new health check: the replayer doesn't send into a service that is
+// down because a healthy answer is still cached (30 s).
+func TestFileReplay_BatchFails_HealthCheckedBeforeTheNext(t *testing.T) {
+	dir := t.TempDir()
+	srv := newLimitedAuditServer(t, newReplayClock(), 0)
+	srv.answer = func(int) int { return http.StatusServiceUnavailable }
+	srv.onBatch = func() { srv.audit.healthy.Store(false) }
+	fr := newPacedReplayer(t, dir, srv)
+	writeAgedEvents(t, dir, "audit-2026-01-01.jsonl", 1)
+
+	require.NoError(t, fr.Start(context.Background()))
+	t.Cleanup(func() { _ = fr.Shutdown(context.Background()) })
+	require.Eventually(t, func() bool { return srv.audit.healthProbes.Load() >= 2 }, 5*time.Second, time.Millisecond)
+	require.NoError(t, fr.Shutdown(context.Background()))
+	assert.Len(t, srv.sent(), 1, "no batch while the service is unhealthy")
+}
+
+// A canceled context ends the pause too.
+func TestFileReplay_ContextCanceledDuringThePause_StopsAtOnce(t *testing.T) {
+	dir := t.TempDir()
+	srv := newLimitedAuditServer(t, newReplayClock(), 0)
+	fr := newPacedReplayer(t, dir, srv)
+	fr.batchSize = 1
+	ids := writeAgedEvents(t, dir, "audit-2026-01-01.jsonl", 3)
+	paused, _ := pausedReplay(fr) // the pause never ends
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, fr.Start(ctx))
+	waitFor(t, paused, "pause before the second batch")
+	cancel()
+	waitFor(t, fr.doneCh, "replayer stopped")
+	assert.Equal(t, ids[:1], sentIDs(srv.sent(), accepted))
+	assert.Len(t, jsonlFiles(t, dir), 1)
+}
+
+// AC-4 with a replayer as producers build it: the real clock and the real pause.
+func TestFileReplay_RealClock_PausesBetweenBatches(t *testing.T) {
+	dir := t.TempDir()
+	srv := newTestAuditServer(t)
+	cfg := DefaultFileReplayConfig(dir)
+	cfg.BatchSize = 1
+	fr, err := NewFileReplayer(cfg, newTestHTTPWriter(t, srv.server.URL), bufTestLogger(&syncBuffer{}))
+	require.NoError(t, err)
+	writeAgedEvents(t, dir, "audit-2026-01-01.jsonl", 2)
+
+	start := time.Now()
+	require.NoError(t, fr.replayFiles(context.Background()))
+	assert.GreaterOrEqual(t, time.Since(start), time.Second)
+	assert.Equal(t, int32(2), srv.batchCalls.Load())
 }
