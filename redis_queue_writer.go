@@ -136,6 +136,10 @@ func NewRedisQueueWriter(cfg RedisQueueWriterConfig, redisClient pkgredis.RedisC
 	}, nil
 }
 
+// queueTTLTimeout bounds the command that sets the queue's TTL, which runs after a stored push even
+// when the caller's context has ended (AIN-356).
+const queueTTLTimeout = time.Second
+
 // WriteBatch serializes events to JSON and pushes them to the Redis List via LPUSH.
 // Returns errors on failure so the AuditRouter can apply its dispatch strategy.
 func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) error {
@@ -202,9 +206,12 @@ func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEv
 	w.setNotStored(nil)
 	w.pushed.Store(true)
 
-	// Set TTL on queue key to bound PII retention (resets on each write)
+	// Set TTL on queue key to bound PII retention (resets on each write). The push may have used
+	// up ctx, and the events are stored: the TTL gets its own time.
 	if w.queueTTL > 0 {
-		if _, expErr := w.redis.Expire(ctx, w.queueKey, w.queueTTL); expErr != nil {
+		expireCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queueTTLTimeout)
+		defer cancel()
+		if _, expErr := w.redis.Expire(expireCtx, w.queueKey, w.queueTTL); expErr != nil {
 			w.log.Warn("redis queue writer: failed to set queue TTL",
 				"error", expErr, "queue_key", w.queueKey, "ttl", w.queueTTL)
 		}

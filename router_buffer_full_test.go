@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/turnkeystaffing/go-authclient"
 	pkgredis "github.com/turnkeystaffing/go-redis"
 )
 
@@ -39,14 +39,6 @@ func newHangingAuditServer(t *testing.T) (url string, requests <-chan struct{}, 
 	release = sync.OnceFunc(func() { close(answer) })
 	t.Cleanup(release) // before the server closes, which waits for its handlers
 	return srv.server.URL, arrived, release
-}
-
-// refusingAuditServer is the URL of an audit service that refuses connections.
-func refusingAuditServer(t *testing.T) (url string) {
-	t.Helper()
-	srv := httptest.NewServer(http.NotFoundHandler())
-	srv.Close()
-	return srv.URL
 }
 
 // fillBuffer logs events until the worker is busy with its first batch and the buffer is full.
@@ -79,7 +71,7 @@ func startFullProducer(t *testing.T, refuses bool, redis pkgredis.RedisClient, p
 	var requests <-chan struct{}
 	release := func() {}
 	if refuses {
-		cfg.HTTP.BaseURL = refusingAuditServer(t)
+		cfg.HTTP.BaseURL = "http://127.0.0.1:1" // port 1: refuses connections
 		cfg.HTTP.MaxRetries, cfg.HTTP.RetryBaseDelay = 1, 5*time.Second
 	} else {
 		cfg.HTTP.BaseURL, requests, release = newHangingAuditServer(t)
@@ -125,20 +117,27 @@ func eventsInFiles(t *testing.T, dir string) []string {
 // outOfOrder names the two ways the audit service is out of order (startFullProducer's refuses).
 var outOfOrder = map[string]bool{"service hangs": false, "service refuses connections": true}
 
+// fallbackCase is one state of Redis and where an event goes then.
+type fallbackCase struct {
+	redis   pkgredis.RedisClient
+	written func(t *testing.T, dir string) []string
+}
+
+func fallbackCases() map[string]fallbackCase {
+	mock, failing := pkgredis.NewMockRedisClient(), newMockRedisWithErrors()
+	failing.setLPushErr(errRedis)
+	return map[string]fallbackCase{
+		"to the Redis queue": {mock, func(*testing.T, string) []string {
+			return mock.GetListData(DefaultRedisQueueWriterConfig().QueueKey)
+		}},
+		"to the file without Redis":    {nil, eventsInFiles},
+		"to the file when Redis fails": {failing, eventsInFiles},
+	}
+}
+
 func TestLog_BufferFullAndAuditServiceOutOfOrder_WrittenToTheFallbackWithoutWaiting(t *testing.T) {
 	for service, refuses := range outOfOrder {
-		mock, failingRedis := pkgredis.NewMockRedisClient(), newMockRedisWithErrors()
-		failingRedis.setLPushErr(errRedis)
-		for name, tc := range map[string]struct {
-			redis   pkgredis.RedisClient
-			written func(t *testing.T, dir string) []string
-		}{
-			"to the Redis queue": {mock, func(*testing.T, string) []string {
-				return mock.GetListData(DefaultRedisQueueWriterConfig().QueueKey)
-			}},
-			"to the file without Redis":    {nil, eventsInFiles},
-			"to the file when Redis fails": {failingRedis, eventsInFiles},
-		} {
+		for name, tc := range fallbackCases() {
 			t.Run(service+", "+name, func(t *testing.T) {
 				p := startFullProducer(t, refuses, tc.redis, func(p fullProducer) {
 					p.Router.RegisterEnricher(func(_ context.Context, e *AuditEvent) error {
@@ -190,10 +189,26 @@ func TestLog_BufferFullAndOnlyTheHTTPWriter_StillSent(t *testing.T) {
 	require.Error(t, <-logged, "the server answers 503, so the caller learns the event is lost")
 }
 
+// contextRecorder is a token provider that notes a request made without a deadline. The worker's
+// requests have one.
+type contextRecorder struct {
+	authclient.TokenProvider
+	sawNoDeadline atomic.Bool
+}
+
+func (c *contextRecorder) Token(ctx context.Context) (string, error) {
+	if _, limited := ctx.Deadline(); !limited {
+		c.sawNoDeadline.Store(true)
+	}
+	return c.TokenProvider.Token(ctx)
+}
+
 // When neither Redis nor the file can hold the event, the audit service is its last chance: Log
 // tries it rather than losing the event.
 func TestLog_BufferFullAndNoFallbackWorks_SentToTheAuditService(t *testing.T) {
+	contexts := &contextRecorder{TokenProvider: NewMockTokenProvider("test-token")}
 	p := startFullProducer(t, false, nil, func(p fullProducer) {
+		p.Replayer.httpWriter.tokenProvider = contexts
 		// a directory in the file's place: the writer can't open it, not even as root
 		setWriterDay(p.Replayer.writer, 2)
 		require.NoError(t, os.Mkdir(filepath.Join(p.dir, "audit-2026-01-02.jsonl"), 0o700))
@@ -210,6 +225,7 @@ func TestLog_BufferFullAndNoFallbackWorks_SentToTheAuditService(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the event was not sent")
 	}
+	assert.True(t, contexts.sawNoDeadline.Load(), "its last chance has the time the HTTPWriter needs")
 	cancel()
 	require.Error(t, <-logged, "the caller learns that nothing took the event")
 	assert.Equal(t, uint64(1), p.Router.metrics.EventsFailed.Load())
@@ -222,23 +238,16 @@ func TestLog_BufferFullAndNoFallbackWorks_SentToTheAuditService(t *testing.T) {
 // the same path after the 100 ms it waits for space.
 func TestLog_BufferFillsUpDuringTheCall_WrittenToTheFallbackWithoutWaiting(t *testing.T) {
 	for service, refuses := range outOfOrder {
-		for name, redis := range map[string]*pkgredis.MockRedisClient{"to the Redis queue": pkgredis.NewMockRedisClient(), "to the file": nil} {
+		for name, tc := range fallbackCases() {
 			t.Run(service+", "+name, func(t *testing.T) {
-				var client pkgredis.RedisClient // a nil *MockRedisClient in it wouldn't be nil
-				if redis != nil {
-					client = redis
-				}
-				p := startFullProducer(t, refuses, client, nil)
+				p := startFullProducer(t, refuses, tc.redis, nil)
 				p.Router.config.BufferSize++ // the check sees space the channel doesn't have
 
 				event := createTestEvent()
 				start := time.Now()
 				require.NoError(t, p.Router.Log(context.Background(), event))
 				assert.Less(t, time.Since(start), 2*time.Second, "Log waited for the audit service")
-				written := eventsInFiles(t, p.dir)
-				if redis != nil {
-					written = redis.GetListData(DefaultRedisQueueWriterConfig().QueueKey)
-				}
+				written := tc.written(t, p.dir)
 				require.Len(t, written, 1)
 				assert.Contains(t, written[0], event.ID.String())
 			})
@@ -327,7 +336,7 @@ func TestFileWriter_FailedWrite_ReportedByWriteBatchOnly(t *testing.T) {
 		want    string
 	}{
 		"write fails": {makeTestFinalEvent(), func(t *testing.T, fw *FileWriter) {
-			breakWrites(t, fw)
+			t.Cleanup(breakWrites(t, fw))
 		}, "file writer: write event: "},
 		"sync fails": {makeTestFinalEvent(), func(t *testing.T, fw *FileWriter) {
 			breakSync(t, fw)
@@ -411,4 +420,82 @@ func TestLog_BufferFullAndRedisHangsToo_InTheFileWithinFiveSeconds(t *testing.T)
 	written := eventsInFiles(t, p.dir)
 	require.NotEmpty(t, written)
 	assert.Contains(t, strings.Join(written, "\n"), event.ID.String())
+}
+
+// A Redis that is only slow still gets the event.
+func TestLog_BufferFullAndRedisSlow_StillQueued(t *testing.T) {
+	redis := newExpireRecorder()
+	redis.pushDelay = 300 * time.Millisecond
+	p := startFullProducer(t, true, redis, nil)
+	require.NoError(t, p.Router.Log(context.Background(), createTestEvent()))
+	assert.Len(t, redis.GetListData(DefaultRedisQueueWriterConfig().QueueKey), 1)
+	assert.Empty(t, eventsInFiles(t, p.dir))
+}
+
+// latePushRedis stores a push only when the context has ended: go-redis doesn't give up a command
+// it waits for.
+type latePushRedis struct{ *expireRecorder }
+
+func (c latePushRedis) Unprefixed() pkgredis.RedisClient { return c }
+
+func (c latePushRedis) LPush(ctx context.Context, key string, values ...interface{}) (int64, error) {
+	<-ctx.Done()
+	return c.MockRedisClient.LPush(ctx, key, values...)
+}
+
+// A push that is stored after the write's time limit still sets the queue's expiry, so the
+// events don't stay in Redis for longer than configured.
+func TestRedisQueueWriter_PushStoredAfterTheLimit_ExpirySet(t *testing.T) {
+	redis := latePushRedis{newExpireRecorder()}
+	cfg := DefaultRedisQueueWriterConfig()
+	w, err := NewRedisQueueWriter(withTestService(cfg), redis, bufTestLogger(&syncBuffer{}))
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	require.NoError(t, w.WriteBatch(ctx, []FinalAuditEvent{makeTestFinalEvent()}))
+	ttl, _ := redis.expireFor(cfg.QueueKey)
+	assert.Equal(t, cfg.QueueTTL, ttl)
+	left := redis.deadlineFor("EXPIRE")
+	assert.Positive(t, left, "go-redis doesn't send a command whose context has ended")
+	assert.LessOrEqual(t, left, queueTTLTimeout)
+}
+
+// deadlineWriter is a custom writer that notes whether it was given a time limit.
+type deadlineWriter struct {
+	*MockWriter
+	limited bool
+}
+
+func (w *deadlineWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) error {
+	_, w.limited = ctx.Deadline()
+	return w.MockWriter.WriteBatch(ctx, events)
+}
+
+// The time limit is for Redis, when another writer is left to try. A custom writer, or a Redis
+// queue that is an event's only place, gets the time it needs.
+func TestLog_BufferFull_NoLimitForACustomOrTheLastWriter(t *testing.T) {
+	custom := &deadlineWriter{MockWriter: NewMockWriter("custom")}
+	router := NewAuditRouter(createChainTestConfig(), bufTestLogger(&syncBuffer{}), testNoopRedis())
+	router.RegisterWriter(custom, true)
+	router.RegisterWriter(NewMockWriter("next"), false)
+	require.NoError(t, router.logBufferFull(context.Background(), createTestEvent()))
+	assert.False(t, custom.limited)
+
+	for name, tc := range map[string]struct {
+		next    []AuditWriter
+		limited bool
+	}{"no writer after it": {nil, false}, "a writer after it": {[]AuditWriter{NewMockWriter("next")}, true}} {
+		t.Run("Redis with "+name, func(t *testing.T) {
+			redis := newExpireRecorder()
+			cfg := DefaultRedisQueueWriterConfig()
+			queue, err := NewRedisQueueWriter(withTestService(cfg), redis, bufTestLogger(&syncBuffer{}))
+			require.NoError(t, err)
+			router := NewAuditRouter(createChainTestConfig(), bufTestLogger(&syncBuffer{}), testNoopRedis())
+			for _, w := range append([]AuditWriter{queue}, tc.next...) {
+				router.RegisterWriter(w, false)
+			}
+			require.NoError(t, router.logBufferFull(context.Background(), createTestEvent()))
+			assert.Equal(t, tc.limited, redis.deadlineFor("LPUSH "+cfg.QueueKey) >= 0)
+		})
+	}
 }

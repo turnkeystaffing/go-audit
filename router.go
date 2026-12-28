@@ -283,11 +283,13 @@ func (r *AuditRouter) Log(ctx context.Context, event *AuditEvent) error {
 	return nil
 }
 
-// bufferFullWriteTimeout limits a write to the Redis queue when Log has no buffer space, so a Redis
-// that hangs holds up the caller only once. go-redis notices the limit after the command it waits
-// for, which ends with the client's own timeout (3 s by default). If Redis stores the event after
-// all, it is in the file too and the audit service stores it once (AIN-356).
-const bufferFullWriteTimeout = 2 * time.Second
+// bufferFullWriteTimeout limits the write to the Redis queue when Log has no buffer space and
+// another writer is left to try, so a Redis that hangs doesn't hold up the caller for each of its
+// commands. go-redis notices the limit while it waits for a free connection, but not while it waits
+// for an answer: that ends with the client's own timeout (3 s by default), so the caller waits about
+// 4 s at most. If Redis stores the event after all, it is in the file too and the audit service
+// stores it once (AIN-356).
+const bufferFullWriteTimeout = time.Second
 
 // logBufferFull writes an event Log has no buffer space for on the caller's goroutine. A chain
 // tries the HTTPWriter last: an audit service that hangs is what fills the buffer, and waiting
@@ -317,18 +319,17 @@ func (r *AuditRouter) logBufferFull(ctx context.Context, event *AuditEvent) erro
 		// Continue with the unenriched event, as LogCritical does
 	}
 	events := []FinalAuditEvent{enriched}
-	for _, w := range writers {
-		var err error
-		switch writer := w.(type) {
-		case *FileWriter:
-			err = writer.writeBatch(ctx, events) // WriteBatch hides a failed write
-		case *HTTPWriter:
-			err = writer.WriteBatch(ctx, events)
-		default:
-			writeCtx, cancel := context.WithTimeout(ctx, bufferFullWriteTimeout)
-			err = writer.WriteBatch(writeCtx, events)
-			cancel()
+	for i, w := range writers {
+		writeCtx, cancel := ctx, context.CancelFunc(func() {})
+		if _, isRedis := w.(*RedisQueueWriter); isRedis && i < len(writers)-1 {
+			writeCtx, cancel = context.WithTimeout(ctx, bufferFullWriteTimeout)
 		}
+		write := w.WriteBatch
+		if fw, isFile := w.(*FileWriter); isFile {
+			write = fw.writeBatch // WriteBatch hides a failed write
+		}
+		err := write(writeCtx, events)
+		cancel()
 		if err != nil {
 			r.log.Warn("buffer full: writer failed, trying next",
 				"writer", w.Name(),
