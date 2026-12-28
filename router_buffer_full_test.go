@@ -1,15 +1,19 @@
 package audit
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -82,6 +86,7 @@ func startFullProducer(t *testing.T, refuses bool, redis pkgredis.RedisClient, p
 		cfg.HTTP.Timeout = 5 * time.Second
 	}
 	cfg.RedisClient = redis
+	cfg.RedisQueue = DefaultRedisQueueWriterConfig() // with its queue limit, as producers set it
 	cfg.RouterConfig = DefaultConfig()
 	cfg.RouterConfig.BufferSize, cfg.RouterConfig.BatchSize = 100, 10
 	logs := &syncBuffer{}
@@ -336,4 +341,74 @@ func TestFileWriter_FailedWrite_ReportedByWriteBatchOnly(t *testing.T) {
 			require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{tc.event}), "always nil")
 		})
 	}
+}
+
+// freezingRedis is a Redis server that answers until freeze is called, then accepts connections
+// and commands and answers nothing.
+func freezingRedis(t *testing.T) (addr string, freeze func()) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	var frozen atomic.Bool
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return // the test is over
+			}
+			go func() {
+				defer conn.Close()
+				lines := bufio.NewScanner(conn)
+				for lines.Scan() {
+					// a command is "*<n>", then "$<length>" and the text for each of its n parts
+					parts, isCommand := strings.CutPrefix(lines.Text(), "*")
+					if !isCommand {
+						continue
+					}
+					n, _ := strconv.Atoi(parts)
+					name := ""
+					for i := 0; i < 2*n && lines.Scan(); i++ {
+						if i == 1 {
+							name = strings.ToUpper(lines.Text())
+						}
+					}
+					switch {
+					case frozen.Load():
+					case name == "HELLO":
+						_, _ = conn.Write([]byte("-ERR unknown command\r\n")) // as Redis before 6 does
+					default:
+						_, _ = conn.Write([]byte("+OK\r\n"))
+					}
+				}
+			}()
+		}
+	}()
+	return listener.Addr().String(), func() { frozen.Store(true) }
+}
+
+// AC-10: with the audit service and Redis both hanging, Log waits for Redis only so long, and the
+// event goes to the file. The client is built as producers build it, with Redis's own timeouts.
+func TestLog_BufferFullAndRedisHangsToo_InTheFileWithinFiveSeconds(t *testing.T) {
+	addr, freeze := freezingRedis(t)
+	host, port, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	portNumber, err := strconv.Atoi(port)
+	require.NoError(t, err)
+	client, err := pkgredis.NewUniversalClient(&pkgredis.ClientConfig{Host: host, Port: portNumber, PoolSize: 5, MaxRetries: 3})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, client.Ping(context.Background()).Err(), "Redis worked before")
+	freeze()
+
+	p := startFullProducer(t, false, pkgredis.NewPrefixedClient(client, "test:"), nil)
+	event := createTestEvent()
+	start := time.Now()
+	require.NoError(t, p.Router.Log(context.Background(), event))
+	waited := time.Since(start)
+	t.Log("Log waited", waited)
+	assert.Less(t, waited, 5*time.Second)
+	written := eventsInFiles(t, p.dir)
+	require.NotEmpty(t, written)
+	assert.Contains(t, strings.Join(written, "\n"), event.ID.String())
 }
