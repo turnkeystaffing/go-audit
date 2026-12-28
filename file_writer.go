@@ -61,8 +61,9 @@ func (w *FileWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 	return nil
 }
 
-// writeBatch is WriteBatch with the outcome: it returns the first error of an event that may not
-// be on disk. The router needs it when the file is an event's last place (see logBufferFull).
+// writeBatch is WriteBatch with the outcome: it returns the first error it met. The router needs
+// it when the file is an event's last place (see logBufferFull). After a failed sync the events
+// may be in the file all the same; one that is also sent another way is stored once.
 func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) error {
 	if len(events) == 0 {
 		return nil

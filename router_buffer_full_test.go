@@ -3,15 +3,14 @@ package audit
 import (
 	"context"
 	"encoding/json"
-	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	pkgredis "github.com/turnkeystaffing/go-redis"
@@ -47,61 +46,89 @@ func fillBuffer(t *testing.T, router *AuditRouter, requests <-chan struct{}) {
 	}
 }
 
+// fullProducer is a producer whose audit service hangs and whose event buffer is full.
+type fullProducer struct {
+	*ProducerRouter
+	dir      string
+	requests <-chan struct{}
+	logs     *syncBuffer
+}
+
+// startFullProducer builds one with NewProducerRouter; prepare runs before it starts.
+func startFullProducer(t *testing.T, redis pkgredis.RedisClient, prepare func(p fullProducer)) fullProducer {
+	t.Helper()
+	url, requests, release := newHangingAuditServer(t)
+	cfg := testProducerRouterConfig(t)
+	cfg.HTTP.BaseURL = url
+	cfg.HTTP.Timeout = 5 * time.Second
+	cfg.RedisClient = redis
+	cfg.RouterConfig = DefaultConfig()
+	cfg.RouterConfig.BufferSize, cfg.RouterConfig.BatchSize = 100, 10
+	logs := &syncBuffer{}
+	pr, err := NewProducerRouter(cfg, bufTestLogger(logs))
+	require.NoError(t, err)
+	p := fullProducer{ProducerRouter: pr, dir: cfg.FileDir, requests: requests, logs: logs}
+	if prepare != nil {
+		prepare(p)
+	}
+	require.NoError(t, pr.Router.Start(context.Background()))
+	t.Cleanup(func() {
+		release()
+		_ = pr.Router.Shutdown(context.Background())
+	})
+	fillBuffer(t, pr.Router, requests)
+	return p
+}
+
+// eventsInFiles returns the events in a fallback directory.
+func eventsInFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	var lines []string
+	for _, name := range jsonlFiles(t, dir) {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		require.NoError(t, err)
+		lines = append(lines, strings.Split(strings.TrimSpace(string(data)), "\n")...)
+	}
+	return lines
+}
+
 func TestLog_BufferFullAndAuditServiceHangs_WrittenToTheFallbackWithoutWaiting(t *testing.T) {
-	queued := func(t *testing.T, client *pkgredis.MockRedisClient) []uuid.UUID {
-		var ids []uuid.UUID
-		for _, data := range client.GetListData(DefaultRedisQueueWriterConfig().QueueKey) {
-			var e FinalAuditEvent
-			require.NoError(t, json.Unmarshal([]byte(data), &e))
-			ids = append(ids, e.ID)
-		}
-		return ids
-	}
-	inFile := func(t *testing.T, dir string) []uuid.UUID {
-		var ids []uuid.UUID
-		for _, name := range jsonlFiles(t, dir) {
-			ids = append(ids, eventIDsInFile(t, filepath.Join(dir, name))...)
-		}
-		return ids
-	}
 	mock, failingRedis := pkgredis.NewMockRedisClient(), newMockRedisWithErrors()
 	failingRedis.setLPushErr(errRedis)
 	for name, tc := range map[string]struct {
 		redis   pkgredis.RedisClient
-		written func(t *testing.T, dir string) []uuid.UUID
+		written func(t *testing.T, dir string) []string
 	}{
-		"to the Redis queue":           {mock, func(t *testing.T, _ string) []uuid.UUID { return queued(t, mock) }},
-		"to the file without Redis":    {nil, inFile},
-		"to the file when Redis fails": {failingRedis, inFile},
+		"to the Redis queue": {mock, func(*testing.T, string) []string {
+			return mock.GetListData(DefaultRedisQueueWriterConfig().QueueKey)
+		}},
+		"to the file without Redis":    {nil, eventsInFiles},
+		"to the file when Redis fails": {failingRedis, eventsInFiles},
 	} {
 		t.Run(name, func(t *testing.T) {
-			url, requests, release := newHangingAuditServer(t)
-			cfg := testProducerRouterConfig(t)
-			cfg.HTTP.BaseURL = url
-			cfg.HTTP.Timeout = 5 * time.Second
-			cfg.RedisClient = tc.redis
-			cfg.RouterConfig = DefaultConfig()
-			cfg.RouterConfig.BufferSize, cfg.RouterConfig.BatchSize = 100, 10
-			logs := &syncBuffer{}
-			pr, err := NewProducerRouter(cfg, bufTestLogger(logs))
-			require.NoError(t, err)
-			require.NoError(t, pr.Router.Start(context.Background()))
-			t.Cleanup(func() {
-				release()
-				_ = pr.Router.Shutdown(context.Background())
+			p := startFullProducer(t, tc.redis, func(p fullProducer) {
+				p.Router.RegisterEnricher(func(_ context.Context, e *AuditEvent) error {
+					e.ContextData = map[string]interface{}{"enrichment.test": "enriched"}
+					return nil
+				})
 			})
-			fillBuffer(t, pr.Router, requests)
-			received := pr.Router.metrics.EventsReceived.Load()
+			received, processed := p.Router.metrics.EventsReceived.Load(), p.Router.metrics.EventsProcessed.Load()
 
 			event := createTestEvent()
 			start := time.Now()
-			require.NoError(t, pr.Router.Log(context.Background(), event))
+			require.NoError(t, p.Router.Log(context.Background(), event))
 			assert.Less(t, time.Since(start), 2*time.Second, "Log waited for the audit service")
 
-			assert.Equal(t, []uuid.UUID{event.ID}, tc.written(t, cfg.FileDir))
-			assert.Empty(t, requests, "no request for it to the audit service")
-			assert.Equal(t, received+1, pr.Router.metrics.EventsReceived.Load(), "counted once")
-			assert.NotContains(t, logs.String(), "failed to enrich event")
+			written := tc.written(t, p.dir)
+			require.Len(t, written, 1)
+			var stored FinalAuditEvent
+			require.NoError(t, json.Unmarshal([]byte(written[0]), &stored))
+			assert.Equal(t, event.ID, stored.ID)
+			assert.Equal(t, "enriched", stored.EnrichmentMetadata["enrichment.test"])
+			assert.Empty(t, p.requests, "no request for it to the audit service")
+			assert.Equal(t, received+1, p.Router.metrics.EventsReceived.Load(), "counted once")
+			assert.Equal(t, processed+1, p.Router.metrics.EventsProcessed.Load())
+			assert.NotContains(t, p.logs.String(), "failed to enrich event")
 		})
 	}
 }
@@ -111,19 +138,18 @@ func TestLog_BufferFullAndOnlyTheHTTPWriter_StillSent(t *testing.T) {
 	url, requests, release := newHangingAuditServer(t)
 	cfg := createChainTestConfig()
 	cfg.BufferSize, cfg.BatchSize = 100, 10
-	router := NewAuditRouter(cfg, slog.New(slog.NewTextHandler(os.Stdout, nil)), testNoopRedis())
+	router := NewAuditRouter(cfg, bufTestLogger(&syncBuffer{}), testNoopRedis())
 	router.RegisterWriter(newTestHTTPWriter(t, url), true)
 	require.NoError(t, router.Start(context.Background()))
-	t.Cleanup(func() { _ = router.Shutdown(context.Background()) })
+	t.Cleanup(func() {
+		release()
+		_ = router.Shutdown(context.Background())
+	})
 	fillBuffer(t, router, requests)
 
 	logged := make(chan error, 1)
 	go func() { logged <- router.Log(context.Background(), createTestEvent()) }()
-	select {
-	case <-requests:
-	case <-time.After(5 * time.Second):
-		t.Error("the event was not sent")
-	}
+	waitFor(t, requests, "the event at the audit service")
 	release()
 	require.Error(t, <-logged, "the server answers 503, so the caller learns the event is lost")
 }
@@ -131,31 +157,18 @@ func TestLog_BufferFullAndOnlyTheHTTPWriter_StillSent(t *testing.T) {
 // When neither Redis nor the file can hold the event, the audit service is its last chance: Log
 // tries it rather than losing the event.
 func TestLog_BufferFullAndNoFallbackWorks_SentToTheAuditService(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root can write to a read-only directory")
-	}
-	url, requests, release := newHangingAuditServer(t)
-	cfg := testProducerRouterConfig(t)
-	cfg.HTTP.BaseURL = url
-	cfg.RedisClient = nil
-	cfg.RouterConfig = DefaultConfig()
-	cfg.RouterConfig.BufferSize, cfg.RouterConfig.BatchSize = 100, 10
-	pr, err := NewProducerRouter(cfg, bufTestLogger(&syncBuffer{}))
-	require.NoError(t, err)
-	require.NoError(t, os.Chmod(cfg.FileDir, 0o500))
-	require.NoError(t, pr.Router.Start(context.Background()))
-	t.Cleanup(func() {
-		release()
-		_ = pr.Router.Shutdown(context.Background())
+	p := startFullProducer(t, nil, func(p fullProducer) {
+		// a directory in the file's place: the writer can't open it, not even as root
+		setWriterDay(p.Replayer.writer, 2)
+		require.NoError(t, os.Mkdir(filepath.Join(p.dir, "audit-2026-01-02.jsonl"), 0o700))
 	})
-	fillBuffer(t, pr.Router, requests)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	logged := make(chan error, 1)
-	go func() { logged <- pr.Router.Log(ctx, createTestEvent()) }()
+	go func() { logged <- p.Router.Log(ctx, createTestEvent()) }()
 	select {
-	case <-requests:
+	case <-p.requests:
 	case err := <-logged:
 		t.Fatalf("Log returned %v, but the event is stored nowhere", err)
 	case <-time.After(5 * time.Second):
@@ -163,37 +176,25 @@ func TestLog_BufferFullAndNoFallbackWorks_SentToTheAuditService(t *testing.T) {
 	}
 	cancel()
 	require.Error(t, <-logged, "the caller learns that nothing took the event")
-	assert.Equal(t, uint64(1), pr.Router.metrics.EventsLost.Load())
-	assert.Zero(t, pr.Router.metrics.EventsCriticalRejected.Load(), "it wasn't a critical event")
+	assert.Equal(t, uint64(1), p.Router.metrics.EventsFailed.Load())
+	assert.Equal(t, uint64(1), p.Router.metrics.EventsLost.Load())
+	assert.Zero(t, p.Router.metrics.EventsCriticalRejected.Load(), "it wasn't a critical event")
+	assert.Contains(t, p.logs.String(), "buffer full: all writers failed, event lost")
 }
 
 // The buffer can also fill between Log's check and its send: the event takes the same path after
 // the 100 ms it waits for space.
 func TestLog_NoBufferSpaceInTime_WrittenToTheFallbackWithoutWaiting(t *testing.T) {
-	url, requests, release := newHangingAuditServer(t)
-	cfg := testProducerRouterConfig(t)
-	cfg.HTTP.BaseURL = url
-	cfg.HTTP.Timeout = 5 * time.Second
-	cfg.RedisClient = nil
-	cfg.RouterConfig = DefaultConfig()
-	cfg.RouterConfig.BufferSize, cfg.RouterConfig.BatchSize = 100, 10
-	pr, err := NewProducerRouter(cfg, bufTestLogger(&syncBuffer{}))
-	require.NoError(t, err)
-	require.NoError(t, pr.Router.Start(context.Background()))
-	t.Cleanup(func() {
-		release()
-		_ = pr.Router.Shutdown(context.Background())
-	})
-	fillBuffer(t, pr.Router, requests)
-	pr.Router.config.BufferSize++ // the check sees space the channel doesn't have
+	p := startFullProducer(t, nil, nil)
+	p.Router.config.BufferSize++ // the check sees space the channel doesn't have
 
 	event := createTestEvent()
 	start := time.Now()
-	require.NoError(t, pr.Router.Log(context.Background(), event))
+	require.NoError(t, p.Router.Log(context.Background(), event))
 	assert.Less(t, time.Since(start), 2*time.Second, "Log waited for the audit service")
-	files := jsonlFiles(t, cfg.FileDir)
-	require.Len(t, files, 1)
-	assert.Equal(t, []uuid.UUID{event.ID}, eventIDsInFile(t, filepath.Join(cfg.FileDir, files[0])))
+	written := eventsInFiles(t, p.dir)
+	require.Len(t, written, 1)
+	assert.Contains(t, written[0], event.ID.String())
 }
 
 // A fan-out router writes an event it has no buffer space for to all writers, as before.
@@ -213,7 +214,9 @@ func TestLog_BufferFullWithFanOut_WrittenToAllWriters(t *testing.T) {
 	for range cfg.BatchSize {
 		require.NoError(t, router.Log(context.Background(), createTestEvent()))
 	}
-	blocking.WaitForBlock() // the worker hangs in the first batch
+	blocking.WaitForBlock() // the worker hangs in the first batch, which the others have by then:
+	require.True(t, first.WaitForEvents(cfg.BatchSize, 5*time.Second))
+	require.True(t, second.WaitForEvents(cfg.BatchSize, 5*time.Second))
 	for router.BufferLen() < router.BufferCap() {
 		require.NoError(t, router.Log(context.Background(), createTestEvent()))
 	}
@@ -224,8 +227,35 @@ func TestLog_BufferFullWithFanOut_WrittenToAllWriters(t *testing.T) {
 	require.NoError(t, router.Log(ctx, event))
 	for _, w := range []*MockWriter{first, second} {
 		calls := w.GetWriteBatchCalls()
-		last := calls[len(calls)-1]
-		require.Len(t, last, 1, w.Name())
-		assert.Equal(t, event.ID, last[0].ID, w.Name())
+		require.Len(t, calls, 2, w.Name())
+		require.Len(t, calls[1], 1, w.Name())
+		assert.Equal(t, event.ID, calls[1][0].ID, w.Name())
+	}
+}
+
+// FileWriter.writeBatch reports what WriteBatch hides: an event that isn't in the file.
+func TestFileWriter_FailedWrite_ReportedByWriteBatchOnly(t *testing.T) {
+	unmarshalable := makeTestFinalEvent()
+	unmarshalable.EnrichmentMetadata = map[string]interface{}{"enrichment.bad": make(chan int)}
+	for name, tc := range map[string]struct {
+		event   FinalAuditEvent
+		prepare func(t *testing.T, fw *FileWriter)
+		want    string
+	}{
+		"write fails": {makeTestFinalEvent(), func(t *testing.T, fw *FileWriter) {
+			require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+			readOnly, err := os.Open(writerFile(t, fw))
+			require.NoError(t, err)
+			require.NoError(t, fw.currentFile.Close())
+			fw.currentFile = readOnly
+		}, "file writer: write event: "},
+		"event can't be encoded": {unmarshalable, func(*testing.T, *FileWriter) {}, "file writer: marshal event: "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fw := newClaimTestWriter(t, t.TempDir())
+			tc.prepare(t, fw)
+			require.ErrorContains(t, fw.writeBatch(context.Background(), []FinalAuditEvent{tc.event}), tc.want)
+			require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{tc.event}), "always nil")
+		})
 	}
 }

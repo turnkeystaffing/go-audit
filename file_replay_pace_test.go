@@ -447,7 +447,7 @@ func TestFileReplay_ShutdownDuringTheLastBatch_NextFileUntouched(t *testing.T) {
 	assert.Equal(t, []string{"audit-2026-01-02.jsonl"}, jsonlFiles(t, dir))
 }
 
-// waitFor fails the test when ch isn't closed within 5 s.
+// waitFor fails the test when ch isn't closed and gets no value within 5 s.
 func waitFor(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
 	select {

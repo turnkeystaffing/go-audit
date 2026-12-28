@@ -287,7 +287,8 @@ func (r *AuditRouter) Log(ctx context.Context, event *AuditEvent) error {
 // tries the HTTPWriter last: an audit service that hangs is what fills the buffer, and waiting
 // for it here would hold up the caller for all of the writer's attempts (AIN-356). The Redis
 // queue or the file takes the event, from where it still reaches the service. Only when neither
-// does, the service is the event's last chance.
+// does, the service is the event's last chance. A nil from any other writer counts as stored: a
+// writer that hides its failures should come with a way to see them here, as the FileWriter does.
 func (r *AuditRouter) logBufferFull(ctx context.Context, event *AuditEvent) error {
 	if r.config.DispatchStrategy != DispatchChain {
 		return r.LogCritical(ctx, event)
@@ -327,6 +328,9 @@ func (r *AuditRouter) logBufferFull(ctx context.Context, event *AuditEvent) erro
 
 	r.metrics.EventsFailed.Add(1)
 	r.metrics.EventsLost.Add(1)
+	r.log.Error("buffer full: all writers failed, event lost",
+		"writer_count", len(writers),
+		"action", event.Action)
 	return fmt.Errorf("audit buffer full: all %d writers failed", len(writers))
 }
 
