@@ -206,6 +206,8 @@ const criticalEventTimeout = 100 * time.Millisecond
 // Log sends an audit event for asynchronous processing.
 // This is used for routine events that should not block the caller.
 // The event is sent to a buffered channel and processed by a background worker.
+// When the buffer is full the event is written before Log returns, with DispatchChain to the
+// writers after the HTTPWriter only (see logBufferFull).
 //
 // If event.Critical is true, the event bypasses the async channel and is written
 // synchronously to all writers with a tight timeout. An error is returned only
@@ -259,7 +261,7 @@ func (r *AuditRouter) Log(ctx context.Context, event *AuditEvent) error {
 		if currentSize >= uint64(r.config.BufferSize) {
 			r.log.Error("audit buffer full, switching to synchronous write",
 				"action", event.Action)
-			return r.LogCritical(ctx, event)
+			return r.logBufferFull(ctx, event)
 		}
 	} else {
 		// Reset alert if we've dropped below threshold
@@ -276,9 +278,37 @@ func (r *AuditRouter) Log(ctx context.Context, event *AuditEvent) error {
 	if !sent {
 		r.log.Warn("failed to send event to channel, using synchronous write",
 			"action", event.Action)
-		return r.LogCritical(ctx, event)
+		return r.logBufferFull(ctx, event)
 	}
 	return nil
+}
+
+// logBufferFull writes an event Log has no buffer space for on the caller's goroutine. A chain
+// leaves out the HTTPWriter: an audit service that hangs is what fills the buffer, and waiting
+// for it here would hold up the caller for all of the writer's attempts (AIN-356). The event goes
+// to the next writers, the Redis queue and the file, from where it still reaches the service.
+func (r *AuditRouter) logBufferFull(ctx context.Context, event *AuditEvent) error {
+	if r.config.DispatchStrategy != DispatchChain {
+		return r.LogCritical(ctx, event)
+	}
+	var fallbacks []AuditWriter
+	for _, w := range r.GetWritersSnapshot() {
+		if _, isHTTP := w.(*HTTPWriter); !isHTTP {
+			fallbacks = append(fallbacks, w)
+		}
+	}
+	if len(fallbacks) == 0 {
+		return r.LogCritical(ctx, event) // no other place to keep the event
+	}
+
+	enriched, err := r.enrichEvent(ctx, event)
+	if err != nil {
+		r.log.Error("failed to enrich event",
+			"error", err,
+			"action", event.Action)
+		// Continue with the unenriched event, as LogCritical does
+	}
+	return r.logCriticalChain(ctx, event, enriched, fallbacks)
 }
 
 // trySendEvent attempts to send an event to the channel with a timeout.
@@ -344,7 +374,7 @@ func (r *AuditRouter) LogCritical(ctx context.Context, event *AuditEvent) error 
 
 	switch r.config.DispatchStrategy {
 	case DispatchChain:
-		return r.logCriticalChain(ctx, event, enriched)
+		return r.logCriticalChain(ctx, event, enriched, r.GetWritersSnapshot())
 	default:
 		return r.logCriticalFanOut(ctx, event, enriched)
 	}
@@ -395,13 +425,8 @@ func (r *AuditRouter) logCriticalFanOut(ctx context.Context, event *AuditEvent, 
 	return nil
 }
 
-// logCriticalChain tries writers sequentially in registration order, stopping on first success.
-func (r *AuditRouter) logCriticalChain(ctx context.Context, event *AuditEvent, enriched FinalAuditEvent) error {
-	r.mu.RLock()
-	writers := make([]AuditWriter, len(r.writers))
-	copy(writers, r.writers)
-	r.mu.RUnlock()
-
+// logCriticalChain tries writers sequentially in the given order, stopping on first success.
+func (r *AuditRouter) logCriticalChain(ctx context.Context, event *AuditEvent, enriched FinalAuditEvent, writers []AuditWriter) error {
 	for _, w := range writers {
 		if err := w.WriteBatch(ctx, []FinalAuditEvent{enriched}); err != nil {
 			r.log.Warn("LogCritical chain dispatch: writer failed, trying next",
