@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,13 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	pkgredis "github.com/turnkeystaffing/go-redis"
 )
 
-// AIN-356 AC-8: an audit service that hangs fills the producer's buffer; Log must not wait for it.
+// AIN-356 AC-8: an audit service that hangs or refuses connections fills the producer's buffer; Log
+// must not wait for it.
 
 // newHangingAuditServer accepts batches and doesn't answer them until release is called (at the
 // latest at the end of the test). The returned channel gets a value for each batch.
@@ -36,33 +37,50 @@ func newHangingAuditServer(t *testing.T) (url string, requests <-chan struct{}, 
 	return srv.server.URL, arrived, release
 }
 
-// fillBuffer logs events until the worker hangs in its HTTP request and the buffer is full.
-func fillBuffer(t *testing.T, router *AuditRouter, requests <-chan struct{}) {
+// refusingAuditServer is the URL of an audit service that refuses connections.
+func refusingAuditServer(t *testing.T) (url string) {
+	t.Helper()
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	return srv.URL
+}
+
+// fillBuffer logs events until the worker is busy with its first batch and the buffer is full.
+func fillBuffer(t *testing.T, router *AuditRouter) {
 	t.Helper()
 	for range router.config.BatchSize {
 		require.NoError(t, router.Log(context.Background(), createTestEvent()))
 	}
-	waitFor(t, requests, "the worker's first batch")
+	// the worker sends the batch as soon as it has read its last event
+	require.Eventually(t, func() bool { return router.BufferLen() == 0 }, 5*time.Second, time.Millisecond)
 	for router.BufferLen() < router.BufferCap() {
 		require.NoError(t, router.Log(context.Background(), createTestEvent()))
 	}
 }
 
-// fullProducer is a producer whose audit service hangs and whose event buffer is full.
+// fullProducer is a producer whose audit service is out of order and whose event buffer is full.
 type fullProducer struct {
 	*ProducerRouter
 	dir      string
-	requests <-chan struct{}
+	requests <-chan struct{} // batches at the audit service; nil when it refuses connections
 	logs     *syncBuffer
 }
 
-// startFullProducer builds one with NewProducerRouter; prepare runs before it starts.
-func startFullProducer(t *testing.T, redis pkgredis.RedisClient, prepare func(p fullProducer)) fullProducer {
+// startFullProducer builds one with NewProducerRouter; prepare runs before it starts. The worker
+// is busy with its first batch for at least 5 s: in one request to a service that hangs, or in
+// the waits between its attempts at one that refuses connections.
+func startFullProducer(t *testing.T, refuses bool, redis pkgredis.RedisClient, prepare func(p fullProducer)) fullProducer {
 	t.Helper()
-	url, requests, release := newHangingAuditServer(t)
 	cfg := testProducerRouterConfig(t)
-	cfg.HTTP.BaseURL = url
-	cfg.HTTP.Timeout = 5 * time.Second
+	var requests <-chan struct{}
+	release := func() {}
+	if refuses {
+		cfg.HTTP.BaseURL = refusingAuditServer(t)
+		cfg.HTTP.MaxRetries, cfg.HTTP.RetryBaseDelay = 1, 5*time.Second
+	} else {
+		cfg.HTTP.BaseURL, requests, release = newHangingAuditServer(t)
+		cfg.HTTP.Timeout = 5 * time.Second
+	}
 	cfg.RedisClient = redis
 	cfg.RouterConfig = DefaultConfig()
 	cfg.RouterConfig.BufferSize, cfg.RouterConfig.BatchSize = 100, 10
@@ -73,12 +91,17 @@ func startFullProducer(t *testing.T, redis pkgredis.RedisClient, prepare func(p 
 	if prepare != nil {
 		prepare(p)
 	}
-	require.NoError(t, pr.Router.Start(context.Background()))
+	ctx, stop := context.WithCancel(context.Background())
+	require.NoError(t, pr.Router.Start(ctx))
 	t.Cleanup(func() {
+		stop() // ends the worker's attempts
 		release()
 		_ = pr.Router.Shutdown(context.Background())
 	})
-	fillBuffer(t, pr.Router, requests)
+	fillBuffer(t, pr.Router)
+	if requests != nil {
+		waitFor(t, requests, "the worker's first batch")
+	}
 	return p
 }
 
@@ -94,44 +117,49 @@ func eventsInFiles(t *testing.T, dir string) []string {
 	return lines
 }
 
-func TestLog_BufferFullAndAuditServiceHangs_WrittenToTheFallbackWithoutWaiting(t *testing.T) {
-	mock, failingRedis := pkgredis.NewMockRedisClient(), newMockRedisWithErrors()
-	failingRedis.setLPushErr(errRedis)
-	for name, tc := range map[string]struct {
-		redis   pkgredis.RedisClient
-		written func(t *testing.T, dir string) []string
-	}{
-		"to the Redis queue": {mock, func(*testing.T, string) []string {
-			return mock.GetListData(DefaultRedisQueueWriterConfig().QueueKey)
-		}},
-		"to the file without Redis":    {nil, eventsInFiles},
-		"to the file when Redis fails": {failingRedis, eventsInFiles},
-	} {
-		t.Run(name, func(t *testing.T) {
-			p := startFullProducer(t, tc.redis, func(p fullProducer) {
-				p.Router.RegisterEnricher(func(_ context.Context, e *AuditEvent) error {
-					e.ContextData = map[string]interface{}{"enrichment.test": "enriched"}
-					return nil
+// outOfOrder names the two ways the audit service is out of order (startFullProducer's refuses).
+var outOfOrder = map[string]bool{"service hangs": false, "service refuses connections": true}
+
+func TestLog_BufferFullAndAuditServiceOutOfOrder_WrittenToTheFallbackWithoutWaiting(t *testing.T) {
+	for service, refuses := range outOfOrder {
+		mock, failingRedis := pkgredis.NewMockRedisClient(), newMockRedisWithErrors()
+		failingRedis.setLPushErr(errRedis)
+		for name, tc := range map[string]struct {
+			redis   pkgredis.RedisClient
+			written func(t *testing.T, dir string) []string
+		}{
+			"to the Redis queue": {mock, func(*testing.T, string) []string {
+				return mock.GetListData(DefaultRedisQueueWriterConfig().QueueKey)
+			}},
+			"to the file without Redis":    {nil, eventsInFiles},
+			"to the file when Redis fails": {failingRedis, eventsInFiles},
+		} {
+			t.Run(service+", "+name, func(t *testing.T) {
+				p := startFullProducer(t, refuses, tc.redis, func(p fullProducer) {
+					p.Router.RegisterEnricher(func(_ context.Context, e *AuditEvent) error {
+						e.ContextData = map[string]interface{}{"enrichment.test": "enriched"}
+						return nil
+					})
 				})
+				received, processed := p.Router.metrics.EventsReceived.Load(), p.Router.metrics.EventsProcessed.Load()
+
+				event := createTestEvent()
+				start := time.Now()
+				require.NoError(t, p.Router.Log(context.Background(), event))
+				assert.Less(t, time.Since(start), 2*time.Second, "Log waited for the audit service")
+
+				written := tc.written(t, p.dir)
+				require.Len(t, written, 1)
+				var stored FinalAuditEvent
+				require.NoError(t, json.Unmarshal([]byte(written[0]), &stored))
+				assert.Equal(t, event.ID, stored.ID)
+				assert.Equal(t, "enriched", stored.EnrichmentMetadata["enrichment.test"])
+				assert.Empty(t, p.requests, "no request for it to the audit service")
+				assert.Equal(t, received+1, p.Router.metrics.EventsReceived.Load(), "counted once")
+				assert.Equal(t, processed+1, p.Router.metrics.EventsProcessed.Load())
+				assert.NotContains(t, p.logs.String(), "failed to enrich event")
 			})
-			received, processed := p.Router.metrics.EventsReceived.Load(), p.Router.metrics.EventsProcessed.Load()
-
-			event := createTestEvent()
-			start := time.Now()
-			require.NoError(t, p.Router.Log(context.Background(), event))
-			assert.Less(t, time.Since(start), 2*time.Second, "Log waited for the audit service")
-
-			written := tc.written(t, p.dir)
-			require.Len(t, written, 1)
-			var stored FinalAuditEvent
-			require.NoError(t, json.Unmarshal([]byte(written[0]), &stored))
-			assert.Equal(t, event.ID, stored.ID)
-			assert.Equal(t, "enriched", stored.EnrichmentMetadata["enrichment.test"])
-			assert.Empty(t, p.requests, "no request for it to the audit service")
-			assert.Equal(t, received+1, p.Router.metrics.EventsReceived.Load(), "counted once")
-			assert.Equal(t, processed+1, p.Router.metrics.EventsProcessed.Load())
-			assert.NotContains(t, p.logs.String(), "failed to enrich event")
-		})
+		}
 	}
 }
 
@@ -147,7 +175,8 @@ func TestLog_BufferFullAndOnlyTheHTTPWriter_StillSent(t *testing.T) {
 		release()
 		_ = router.Shutdown(context.Background())
 	})
-	fillBuffer(t, router, requests)
+	fillBuffer(t, router)
+	waitFor(t, requests, "the worker's first batch")
 
 	logged := make(chan error, 1)
 	go func() { logged <- router.Log(context.Background(), createTestEvent()) }()
@@ -159,7 +188,7 @@ func TestLog_BufferFullAndOnlyTheHTTPWriter_StillSent(t *testing.T) {
 // When neither Redis nor the file can hold the event, the audit service is its last chance: Log
 // tries it rather than losing the event.
 func TestLog_BufferFullAndNoFallbackWorks_SentToTheAuditService(t *testing.T) {
-	p := startFullProducer(t, nil, func(p fullProducer) {
+	p := startFullProducer(t, false, nil, func(p fullProducer) {
 		// a directory in the file's place: the writer can't open it, not even as root
 		setWriterDay(p.Replayer.writer, 2)
 		require.NoError(t, os.Mkdir(filepath.Join(p.dir, "audit-2026-01-02.jsonl"), 0o700))
@@ -184,19 +213,32 @@ func TestLog_BufferFullAndNoFallbackWorks_SentToTheAuditService(t *testing.T) {
 	assert.Contains(t, p.logs.String(), "buffer full: all writers failed, event lost")
 }
 
-// The buffer can also fill between Log's check and its send: the event takes the same path after
-// the 100 ms it waits for space.
-func TestLog_NoBufferSpaceInTime_WrittenToTheFallbackWithoutWaiting(t *testing.T) {
-	p := startFullProducer(t, nil, nil)
-	p.Router.config.BufferSize++ // the check sees space the channel doesn't have
+// The buffer can also fill up during the call, between Log's check and its send: the event takes
+// the same path after the 100 ms it waits for space.
+func TestLog_BufferFillsUpDuringTheCall_WrittenToTheFallbackWithoutWaiting(t *testing.T) {
+	for service, refuses := range outOfOrder {
+		for name, redis := range map[string]*pkgredis.MockRedisClient{"to the Redis queue": pkgredis.NewMockRedisClient(), "to the file": nil} {
+			t.Run(service+", "+name, func(t *testing.T) {
+				var client pkgredis.RedisClient // a nil *MockRedisClient in it wouldn't be nil
+				if redis != nil {
+					client = redis
+				}
+				p := startFullProducer(t, refuses, client, nil)
+				p.Router.config.BufferSize++ // the check sees space the channel doesn't have
 
-	event := createTestEvent()
-	start := time.Now()
-	require.NoError(t, p.Router.Log(context.Background(), event))
-	assert.Less(t, time.Since(start), 2*time.Second, "Log waited for the audit service")
-	files := jsonlFiles(t, p.dir)
-	require.Len(t, files, 1)
-	assert.Equal(t, []uuid.UUID{event.ID}, eventIDsInFile(t, filepath.Join(p.dir, files[0])))
+				event := createTestEvent()
+				start := time.Now()
+				require.NoError(t, p.Router.Log(context.Background(), event))
+				assert.Less(t, time.Since(start), 2*time.Second, "Log waited for the audit service")
+				written := eventsInFiles(t, p.dir)
+				if redis != nil {
+					written = redis.GetListData(DefaultRedisQueueWriterConfig().QueueKey)
+				}
+				require.Len(t, written, 1)
+				assert.Contains(t, written[0], event.ID.String())
+			})
+		}
+	}
 }
 
 // A fan-out router writes an event it has no buffer space for to all writers, as before.
