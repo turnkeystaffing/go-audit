@@ -597,6 +597,36 @@ func TestRedisQueueWriter_WriteBatch_SetsTTLAfterLPush(t *testing.T) {
 	// returns true for the queue key since LPush created it in listData.
 }
 
+// latePushRedis stores a push only when the context has ended: go-redis doesn't give up a command
+// it waits for.
+type latePushRedis struct{ *expireRecorder }
+
+func (c latePushRedis) Unprefixed() pkgredis.RedisClient { return c }
+
+func (c latePushRedis) LPush(ctx context.Context, key string, values ...interface{}) (int64, error) {
+	<-ctx.Done()
+	return c.MockRedisClient.LPush(ctx, key, values...)
+}
+
+// A push that is stored after the write's time limit still sets the queue's expiry, so the
+// events don't stay in Redis for longer than configured.
+func TestRedisQueueWriter_PushStoredAfterTheLimit_ExpirySet(t *testing.T) {
+	redis := latePushRedis{newExpireRecorder()}
+	cfg := DefaultRedisQueueWriterConfig()
+	logs := &syncBuffer{}
+	w, err := NewRedisQueueWriter(withTestService(cfg), redis, bufTestLogger(logs))
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	require.NoError(t, w.WriteBatch(ctx, []FinalAuditEvent{makeTestFinalEvent()}))
+	ttl, _ := redis.expireFor(cfg.QueueKey)
+	assert.Equal(t, cfg.QueueTTL, ttl)
+	left := redis.deadlineFor("EXPIRE")
+	assert.Positive(t, left, "go-redis doesn't send a command whose context has ended")
+	assert.LessOrEqual(t, left, time.Second)
+	assert.NotContains(t, logs.String(), "failed to set queue TTL")
+}
+
 func TestRedisQueueWriter_WriteBatch_NoTTLWhenNegative(t *testing.T) {
 	mock := newMockRedisWithErrors()
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))

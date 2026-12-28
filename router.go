@@ -286,9 +286,10 @@ func (r *AuditRouter) Log(ctx context.Context, event *AuditEvent) error {
 // bufferFullWriteTimeout limits the write to the Redis queue when Log has no buffer space and
 // another writer is left to try, so a Redis that hangs doesn't hold up the caller for each of its
 // commands. go-redis notices the limit while it waits for a free connection, but not while it waits
-// for an answer: that ends with the client's own timeout (3 s by default), so the caller waits about
-// 4 s at most. If Redis stores the event after all, it is in the file too and the audit service
-// stores it once (AIN-356).
+// for an answer: that ends with the client's own timeout (3 s by default). So with a Redis that
+// doesn't answer the caller waits about 4 s at most; one that stores the event late and hangs then
+// adds the time for the queue's expiry (queueTTLTimeout), about as much again. If Redis stores the
+// event after all, it is in the file too and the audit service stores it once (AIN-356).
 const bufferFullWriteTimeout = time.Second
 
 // logBufferFull writes an event Log has no buffer space for on the caller's goroutine. A chain
@@ -515,7 +516,8 @@ func (r *AuditRouter) writeCriticalSync(ctx context.Context, event *AuditEvent) 
 	r.metrics.EventsReceived.Add(1)
 
 	// Single timeout for entire operation (enrichment + writes) — NFR24 compliance.
-	// enrichEvent has its own internal timeout, but the parent context bounds the total.
+	// enrichEvent has its own internal timeout, but the parent context bounds the total, except
+	// for the Redis queue's expiry after a stored push (queueTTLTimeout).
 	critCtx, cancel := context.WithTimeout(ctx, criticalEventTimeout)
 	defer cancel()
 

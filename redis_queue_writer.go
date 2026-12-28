@@ -136,8 +136,9 @@ func NewRedisQueueWriter(cfg RedisQueueWriterConfig, redisClient pkgredis.RedisC
 	}, nil
 }
 
-// queueTTLTimeout bounds the command that sets the queue's TTL, which runs after a stored push even
-// when the caller's context has ended (AIN-356).
+// queueTTLTimeout is the time the command that sets the queue's TTL has to get a connection. It runs
+// after a stored push even when the caller's context has ended (AIN-356). An answer is waited for
+// until the client's own timeout (3 s by default).
 const queueTTLTimeout = time.Second
 
 // WriteBatch serializes events to JSON and pushes them to the Redis List via LPUSH.

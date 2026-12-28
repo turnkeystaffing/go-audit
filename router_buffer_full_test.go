@@ -432,36 +432,6 @@ func TestLog_BufferFullAndRedisSlow_StillQueued(t *testing.T) {
 	assert.Empty(t, eventsInFiles(t, p.dir))
 }
 
-// latePushRedis stores a push only when the context has ended: go-redis doesn't give up a command
-// it waits for.
-type latePushRedis struct{ *expireRecorder }
-
-func (c latePushRedis) Unprefixed() pkgredis.RedisClient { return c }
-
-func (c latePushRedis) LPush(ctx context.Context, key string, values ...interface{}) (int64, error) {
-	<-ctx.Done()
-	return c.MockRedisClient.LPush(ctx, key, values...)
-}
-
-// A push that is stored after the write's time limit still sets the queue's expiry, so the
-// events don't stay in Redis for longer than configured.
-func TestRedisQueueWriter_PushStoredAfterTheLimit_ExpirySet(t *testing.T) {
-	redis := latePushRedis{newExpireRecorder()}
-	cfg := DefaultRedisQueueWriterConfig()
-	logs := &syncBuffer{}
-	w, err := NewRedisQueueWriter(withTestService(cfg), redis, bufTestLogger(logs))
-	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	require.NoError(t, w.WriteBatch(ctx, []FinalAuditEvent{makeTestFinalEvent()}))
-	ttl, _ := redis.expireFor(cfg.QueueKey)
-	assert.Equal(t, cfg.QueueTTL, ttl)
-	left := redis.deadlineFor("EXPIRE")
-	assert.Positive(t, left, "go-redis doesn't send a command whose context has ended")
-	assert.LessOrEqual(t, left, queueTTLTimeout)
-	assert.NotContains(t, logs.String(), "failed to set queue TTL")
-}
-
 // deadlineWriter is a custom writer that notes whether it was given a time limit.
 type deadlineWriter struct {
 	*MockWriter
@@ -481,6 +451,7 @@ func TestLog_BufferFull_NoLimitForACustomOrTheLastWriter(t *testing.T) {
 	router.RegisterWriter(custom, true)
 	router.RegisterWriter(NewMockWriter("next"), false)
 	require.NoError(t, router.logBufferFull(context.Background(), createTestEvent()))
+	require.Equal(t, 1, custom.GetWriteBatchCallCount())
 	assert.False(t, custom.limited)
 
 	for name, tc := range map[string]struct {
@@ -497,7 +468,13 @@ func TestLog_BufferFull_NoLimitForACustomOrTheLastWriter(t *testing.T) {
 				router.RegisterWriter(w, false)
 			}
 			require.NoError(t, router.logBufferFull(context.Background(), createTestEvent()))
-			assert.Equal(t, tc.limited, redis.deadlineFor("LPUSH "+cfg.QueueKey) >= 0)
+			left := redis.deadlineFor("LPUSH " + cfg.QueueKey)
+			if !tc.limited {
+				assert.Equal(t, time.Duration(-1), left, "no deadline")
+				return
+			}
+			assert.Positive(t, left)
+			assert.LessOrEqual(t, left, time.Second, "with 2 s, many callers at once wait over AC-10's 5 s")
 		})
 	}
 }
