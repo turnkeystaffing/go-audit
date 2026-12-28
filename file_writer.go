@@ -62,9 +62,10 @@ func (w *FileWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 	return nil
 }
 
-// writeBatch is WriteBatch with the outcome: it returns the first error it met. The router needs
-// it when the file is an event's last place (see logBufferFull). After a failed sync the events
-// may be in the file all the same; one that is also sent another way is stored once.
+// writeBatch is WriteBatch with the outcome: it returns the first error of an event that may not
+// be in the file. The router needs it when the file is an event's last place (see logBufferFull).
+// After a failed sync the events may be in the file all the same; one that is also sent another
+// way is stored once. A failed reopen after a size rotation is only logged.
 func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) error {
 	if len(events) == 0 {
 		return nil
@@ -103,7 +104,7 @@ func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) err
 		// Write JSON line to file
 		line := string(eventJSON) + "\n"
 		if w.tornLine {
-			line = "\n" + line // keep the event readable: the half line before it is lost anyway
+			line = "\n" + line // keeps the event readable; the replay skips the half line before it
 		}
 		n, err := w.currentFile.WriteString(line)
 		w.tornLine = err != nil
@@ -137,6 +138,7 @@ func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) err
 			w.log.Error("Failed to sync audit log file",
 				"error", err)
 			failed(fmt.Errorf("file writer: sync file: %w", err))
+			w.tornLine = true // the disk may have taken only a part
 		}
 	}
 

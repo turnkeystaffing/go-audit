@@ -2,8 +2,10 @@ package audit
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -28,17 +30,10 @@ func TestFileWriter_HalfWrittenLastLine_NextEventReplayed(t *testing.T) {
 			appendHalfLine(t, path)
 		},
 		"after a failed write": func(t *testing.T, fw *FileWriter, path string) {
-			fw.mu.Lock()
-			require.NoError(t, fw.ensureFile())
-			working := fw.currentFile
-			readOnly, err := os.Open(path)
-			require.NoError(t, err)
-			fw.currentFile = readOnly // the write fails
-			fw.mu.Unlock()
+			restore := breakWrites(t, fw)
 			require.Error(t, fw.writeBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
 			appendHalfLine(t, path) // what a full disk leaves of it
-			require.NoError(t, readOnly.Close())
-			fw.currentFile = working
+			restore()
 		},
 	} {
 		t.Run(what, func(t *testing.T) {
@@ -78,4 +73,36 @@ func TestFileWriter_WholeLastLine_NoExtraLineBreak(t *testing.T) {
 	assert.NotContains(t, string(data), "\n\n")
 	assert.NotEqual(t, byte('\n'), data[0])
 	assert.Len(t, eventIDsInFile(t, filepath.Join(dir, "audit-2026-01-02.jsonl")), 2)
+}
+
+// A file that can't be read back may end with a half line: the next event starts on a new line.
+func TestFileWriter_FileCannotBeRead_NextEventOnItsOwnLine(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a write-only file")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit-2026-01-02.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte("{half"), 0o600))
+	require.NoError(t, os.Chmod(path, 0o200))
+	fw := newClaimTestWriter(t, dir)
+	require.NoError(t, fw.writeBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+
+	require.NoError(t, os.Chmod(path, 0o600))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(string(data), "{half\n{"), "got %.20q", data)
+}
+
+// After a failed sync the disk may have taken only a part of the last line.
+func TestFileWriter_SyncFails_NextEventStartsANewLine(t *testing.T) {
+	fw := newClaimTestWriter(t, t.TempDir())
+	r := breakSync(t, fw)
+	require.Error(t, fw.writeBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+	require.Error(t, fw.writeBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+	fw.mu.Lock()
+	fw.closeCurrent()
+	fw.mu.Unlock()
+	data, err := io.ReadAll(r)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "}\n\n{")
 }

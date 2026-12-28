@@ -3,6 +3,7 @@ package audit
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	pkgredis "github.com/turnkeystaffing/go-redis"
@@ -192,15 +194,16 @@ func TestLog_NoBufferSpaceInTime_WrittenToTheFallbackWithoutWaiting(t *testing.T
 	start := time.Now()
 	require.NoError(t, p.Router.Log(context.Background(), event))
 	assert.Less(t, time.Since(start), 2*time.Second, "Log waited for the audit service")
-	written := eventsInFiles(t, p.dir)
-	require.Len(t, written, 1)
-	assert.Contains(t, written[0], event.ID.String())
+	files := jsonlFiles(t, p.dir)
+	require.Len(t, files, 1)
+	assert.Equal(t, []uuid.UUID{event.ID}, eventIDsInFile(t, filepath.Join(p.dir, files[0])))
 }
 
 // A fan-out router writes an event it has no buffer space for to all writers, as before.
 func TestLog_BufferFullWithFanOut_WrittenToAllWriters(t *testing.T) {
 	cfg := createTestConfig()
 	cfg.BufferSize, cfg.BatchSize = 100, 10
+	cfg.FlushInterval = time.Minute // the first flush is a full batch, however slow the machine is
 	router := NewAuditRouter(cfg, bufTestLogger(&syncBuffer{}), testNoopRedis())
 	blocking, first, second := NewBlockingMockWriter("blocking"), NewMockWriter("first"), NewMockWriter("second")
 	router.RegisterWriter(first, true)
@@ -233,6 +236,40 @@ func TestLog_BufferFullWithFanOut_WrittenToAllWriters(t *testing.T) {
 	}
 }
 
+// breakWrites makes every write of fw fail until the returned function is called.
+func breakWrites(t *testing.T, fw *FileWriter) (restore func()) {
+	t.Helper()
+	fw.mu.Lock()
+	defer fw.mu.Unlock()
+	require.NoError(t, fw.ensureFile())
+	working := fw.currentFile
+	readOnly, err := os.Open(fw.currentPath)
+	require.NoError(t, err)
+	fw.currentFile = readOnly
+	return func() {
+		fw.mu.Lock()
+		defer fw.mu.Unlock()
+		require.NoError(t, readOnly.Close())
+		fw.currentFile = working
+	}
+}
+
+// breakSync gives fw a pipe for a file: it takes the writes and can't be synced. It returns the
+// end to read them from. The path is one that can't be checked, so fw keeps the pipe open.
+func breakSync(t *testing.T, fw *FileWriter) io.Reader {
+	t.Helper()
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close() })
+	fw.mu.Lock()
+	defer fw.mu.Unlock()
+	require.NoError(t, fw.ensureFile())
+	blocked := filepath.Join(fw.currentPath, "x") // below a file: ENOTDIR, not ErrNotExist
+	require.NoError(t, fw.currentFile.Close())
+	fw.currentFile, fw.currentPath = w, blocked
+	return r
+}
+
 // FileWriter.writeBatch reports what WriteBatch hides: an event that isn't in the file.
 func TestFileWriter_FailedWrite_ReportedByWriteBatchOnly(t *testing.T) {
 	unmarshalable := makeTestFinalEvent()
@@ -243,12 +280,11 @@ func TestFileWriter_FailedWrite_ReportedByWriteBatchOnly(t *testing.T) {
 		want    string
 	}{
 		"write fails": {makeTestFinalEvent(), func(t *testing.T, fw *FileWriter) {
-			require.NoError(t, fw.WriteBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
-			readOnly, err := os.Open(writerFile(t, fw))
-			require.NoError(t, err)
-			require.NoError(t, fw.currentFile.Close())
-			fw.currentFile = readOnly
+			breakWrites(t, fw)
 		}, "file writer: write event: "},
+		"sync fails": {makeTestFinalEvent(), func(t *testing.T, fw *FileWriter) {
+			breakSync(t, fw)
+		}, "file writer: sync file: "},
 		"event can't be encoded": {unmarshalable, func(*testing.T, *FileWriter) {}, "file writer: marshal event: "},
 	} {
 		t.Run(name, func(t *testing.T) {
