@@ -241,16 +241,9 @@ func (w *HTTPWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 		return nil
 	}
 
-	// Convert events to wire format
-	dtos := make([]httpEventDTO, len(events))
-	for i, event := range events {
-		dtos[i] = finalEventToDTO(event, w.serviceName)
-	}
-
-	// Marshal request body
-	body, err := json.Marshal(httpBatchRequest{Events: dtos})
+	body, err := w.encodeBatch(events)
 	if err != nil {
-		return fmt.Errorf("http writer: marshal error: %w", err)
+		return err
 	}
 
 	// Retry loop — token fetched per attempt so background refresh is picked up between retries
@@ -297,6 +290,37 @@ func (w *HTTPWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 		"attempts", w.maxRetries+1,
 		"events", len(events))
 	return lastErr
+}
+
+// writeBatchOnce sends a batch with one request, for the FileReplayer, which does its own pacing
+// and retries. Live events go through WriteBatch.
+func (w *HTTPWriter) writeBatchOnce(ctx context.Context, events []FinalAuditEvent) error {
+	body, err := w.encodeBatch(events)
+	if err != nil {
+		return err
+	}
+	token, err := w.tokenProvider.Token(ctx)
+	if err != nil {
+		return fmt.Errorf("http writer: token error: %w", err)
+	}
+	if err := w.doRequest(ctx, body, token, len(events)); err != nil {
+		w.invalidateHealthCache()
+		return err
+	}
+	return nil
+}
+
+// encodeBatch builds the request body for the batch endpoint.
+func (w *HTTPWriter) encodeBatch(events []FinalAuditEvent) ([]byte, error) {
+	dtos := make([]httpEventDTO, len(events))
+	for i, event := range events {
+		dtos[i] = finalEventToDTO(event, w.serviceName)
+	}
+	body, err := json.Marshal(httpBatchRequest{Events: dtos})
+	if err != nil {
+		return nil, fmt.Errorf("http writer: marshal error: %w", err)
+	}
+	return body, nil
 }
 
 // doRequest executes a single HTTP POST to the batch endpoint.

@@ -154,6 +154,7 @@ func newTestFileReplayer(t *testing.T, dir string, httpWriter *HTTPWriter) *File
 	}
 	fr, err := NewFileReplayer(cfg, httpWriter, replayTestLogger())
 	require.NoError(t, err)
+	fr.batchPause = 0 // the real clock: file_replay_pace_test.go tests the pause
 	return fr
 }
 
@@ -428,6 +429,7 @@ func TestFileReplayer_ReplayFile_PartialReplay(t *testing.T) {
 	}
 	fr, err := NewFileReplayer(cfg, hw, replayTestLogger())
 	require.NoError(t, err)
+	fr.batchPause = 0
 
 	events := make([]FinalAuditEvent, 4)
 	for i := range events {
@@ -519,6 +521,7 @@ func TestFileReplayer_BatchSize(t *testing.T) {
 	}
 	fr, err := NewFileReplayer(cfg, hw, replayTestLogger())
 	require.NoError(t, err)
+	fr.batchPause = 0
 
 	// Write 7 events — should produce 3 batch calls (3 + 3 + 1)
 	events := make([]FinalAuditEvent, 7)
@@ -954,6 +957,7 @@ func TestFileReplayer_ReplayFiles_NonexistentDirectory(t *testing.T) {
 	}
 	fr, err := NewFileReplayer(cfg, hw, replayTestLogger())
 	require.NoError(t, err)
+	fr.batchPause = 0
 
 	err = fr.replayFiles(context.Background())
 	require.Error(t, err)

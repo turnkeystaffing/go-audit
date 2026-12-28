@@ -136,6 +136,7 @@ func TestFileReplayer_Integration_FullChain(t *testing.T) {
 	}
 	fr, err := NewFileReplayer(cfg, hw, log)
 	require.NoError(t, err)
+	fr.batchPause = 0
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -207,6 +208,7 @@ func TestFileReplayer_Integration_MultipleFiles(t *testing.T) {
 	}
 	fr, err := NewFileReplayer(cfg, hw, log)
 	require.NoError(t, err)
+	fr.batchPause = 0
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -272,6 +274,7 @@ func TestFileReplayer_Integration_RecoveryAfterFailure(t *testing.T) {
 	}
 	fr, err := NewFileReplayer(cfg, hw, log)
 	require.NoError(t, err)
+	fr.batchPause = 0
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -309,4 +312,51 @@ func TestFileReplayer_Integration_RecoveryAfterFailure(t *testing.T) {
 	// File should be cleaned up
 	_, statErr := os.Stat(filePath)
 	assert.True(t, os.IsNotExist(statErr), "file cleaned up after successful replay")
+}
+
+// AIN-356 AC-1 through the production wiring: files written by the producer's own FileWriter
+// during an outage of two days, sent by its replayer against the audit service's default limit.
+func TestFileReplayer_Integration_LargeFilesThroughProducerRouter(t *testing.T) {
+	clock := newReplayClock()
+	srv := newLimitedAuditServer(t, clock, 100)
+	dir := t.TempDir()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pr, err := NewProducerRouter(ProducerRouterConfig{
+		HTTP:          HTTPWriterConfig{BaseURL: srv.server.URL, ServiceName: "integration-test", MaxRetries: 3},
+		TokenProvider: NewMockTokenProvider("test-token"),
+		FileDir:       dir,
+	}, log)
+	require.NoError(t, err)
+	fileWriter := pr.Replayer.writer
+	t.Cleanup(func() { _ = fileWriter.Shutdown(context.Background()) })
+	useClock(pr.Replayer, clock)
+
+	var want []string
+	for day, count := range map[int]int{1: 25_000, 2: 1_000} {
+		setWriterDay(fileWriter, day)
+		for range count / 100 {
+			events := make([]FinalAuditEvent, 100)
+			for i := range events {
+				events[i] = makeTestFinalEvent()
+				want = append(want, events[i].ID.String())
+			}
+			require.NoError(t, fileWriter.WriteBatch(context.Background(), events))
+		}
+	}
+	files := jsonlFiles(t, dir)
+	require.Len(t, files, 2)
+	for _, name := range files {
+		ageFile(t, filepath.Join(dir, name))
+	}
+
+	start := clock.now()
+	require.NoError(t, pr.Replayer.Start(context.Background()))
+	t.Cleanup(func() { _ = pr.Replayer.Shutdown(context.Background()) })
+	require.Eventually(t, func() bool { return len(jsonlFiles(t, dir)) == 0 }, 30*time.Second, 5*time.Millisecond, "both files are deleted")
+	require.NoError(t, pr.Replayer.Shutdown(context.Background()))
+
+	batches := srv.sent()
+	assert.ElementsMatch(t, want, sentIDs(batches, func(sentBatch) bool { return true }), "every event sent once")
+	assert.Equal(t, len(want), srv.storedCount())
+	assert.Less(t, batches[len(batches)-1].at.Sub(start), 10*time.Minute)
 }

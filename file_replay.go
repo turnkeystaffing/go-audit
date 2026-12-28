@@ -104,9 +104,20 @@ type FileReplayer struct {
 	doneCh      chan struct{}
 	running     atomic.Bool
 	fileRetries map[string]int // in-memory retry counter per filename
+
+	batchPause   time.Duration // from the answer to a batch to the next batch (see sendBatch)
+	lastAnswerAt time.Time     // when the last batch was answered, in any file or run
+
+	now   func() time.Time                     // time.Now; tests control it
+	after func(time.Duration) <-chan time.Time // time.After; tests control it
 }
 
 const defaultMaxFileRetries = 10
+
+// replayBatchPause keeps a replay at 60 batches per minute or less. The audit service takes 100
+// per minute by default (its batch_rate_limit_per_minute), so live events still get through
+// (AIN-356).
+const replayBatchPause = time.Second
 
 // NewFileReplayer creates a new FileReplayer that replays buffered JSONL files via HTTPWriter.
 // A replayer built here claims files with a plain rename, and the FileWriter only notices at
@@ -135,6 +146,9 @@ func NewFileReplayer(cfg FileReplayConfig, httpWriter *HTTPWriter, log *slog.Log
 		maxFileRetries: defaultMaxFileRetries,
 		log:            log,
 		fileRetries:    make(map[string]int),
+		batchPause:     replayBatchPause,
+		now:            time.Now,
+		after:          time.After,
 	}, nil
 }
 
@@ -173,17 +187,14 @@ func (fr *FileReplayer) runLoop(ctx context.Context) {
 	for {
 		delay := calcBackoff(fr.checkInterval, fr.maxBackoff, attempt)
 
-		timer := time.NewTimer(delay)
 		select {
 		case <-fr.stopCh:
-			timer.Stop()
 			fr.log.Info("file replayer: stop signal received")
 			return
 		case <-ctx.Done():
-			timer.Stop()
 			fr.log.Info("file replayer: context canceled")
 			return
-		case <-timer.C:
+		case <-fr.after(delay):
 		}
 
 		// Check health — note: HTTPWriter.Health() caches results for 30s.
@@ -408,11 +419,8 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 
 		// Send batch when full
 		if len(batch) >= fr.batchSize {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err := fr.httpWriter.WriteBatch(ctx, batch); err != nil {
-				return writeBatchError(err)
+			if err := fr.sendBatch(ctx, batch); err != nil {
+				return err
 			}
 			fr.log.Debug("file replayer: batch replayed",
 				"file", filepath.Base(filePath),
@@ -427,11 +435,8 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 
 	// Send remaining events
 	if len(batch) > 0 {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err := fr.httpWriter.WriteBatch(ctx, batch); err != nil {
-			return writeBatchError(err)
+		if err := fr.sendBatch(ctx, batch); err != nil {
+			return err
 		}
 		fr.log.Debug("file replayer: final batch replayed",
 			"file", filepath.Base(filePath),
@@ -447,6 +452,30 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 		"file", filepath.Base(filePath),
 		"events", totalEvents)
 
+	return nil
+}
+
+// sendBatch sends one batch, at least batchPause after the answer to the one before it. It makes
+// one request: a batch that fails is tried again on the next run, since quick retries would take
+// the rate limit from live events (AIN-356).
+func (fr *FileReplayer) sendBatch(ctx context.Context, batch []FinalAuditEvent) error {
+	if !fr.lastAnswerAt.IsZero() {
+		if pause := fr.batchPause - fr.now().Sub(fr.lastAnswerAt); pause > 0 {
+			select {
+			case <-ctx.Done():
+			case <-fr.after(pause):
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	err := fr.httpWriter.writeBatchOnce(ctx, batch)
+	fr.lastAnswerAt = fr.now()
+	if err != nil {
+		return writeBatchError(err)
+	}
 	return nil
 }
 
