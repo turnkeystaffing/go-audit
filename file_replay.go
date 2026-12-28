@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -86,7 +87,10 @@ func calcBackoff(base, max time.Duration, attempt int) time.Duration {
 // claims it: it renames it to <name>.replay-<unix nanos>.jsonl, through the FileWriter when
 // one is wired (NewProducerRouter does), so the writer starts a new file for later events and
 // only the claimed file is removed after its events are sent (AIN-347 AC-26). A claimed file
-// left by a stopped replay is replayed under its claimed name on the next run. Only a file the
+// left by a stopped replay is replayed under its claimed name on the next run. A run that fails
+// inside a file leaves its position, and the next run continues there (AIN-356); the position is
+// in memory, so after a restart the file is sent from the top, and the audit service stores a
+// repeated event once. Only a file the
 // replayer can't read counts toward quarantine in .failed; no answer of the audit service does
 // (see replayFiles: file, local and path failures).
 // It does NOT implement AuditWriter — it is a lifecycle component with Start()/Shutdown().
@@ -103,7 +107,9 @@ type FileReplayer struct {
 	stopCh      chan struct{}
 	doneCh      chan struct{}
 	running     atomic.Bool
-	fileRetries map[string]int // in-memory retry counter per filename
+	fileRetries map[string]int            // in-memory retry counter per filename
+	positions   map[string]replayPosition // how far each claimed file was sent, by filename
+	progressed  bool                      // the current run got a batch through
 
 	batchPause   time.Duration // from the answer to a batch to the next batch (see sendBatch)
 	lastAnswerAt time.Time     // when the last batch was answered, in any file or run
@@ -146,6 +152,7 @@ func NewFileReplayer(cfg FileReplayConfig, httpWriter *HTTPWriter, log *slog.Log
 		maxFileRetries: defaultMaxFileRetries,
 		log:            log,
 		fileRetries:    make(map[string]int),
+		positions:      make(map[string]replayPosition),
 		batchPause:     replayBatchPause,
 		now:            time.Now,
 		after:          time.After,
@@ -211,6 +218,9 @@ func (fr *FileReplayer) runLoop(ctx context.Context) {
 		// Service healthy — attempt replay
 		if err := fr.replayFiles(ctx); err != nil {
 			attempt++
+			if fr.progressed {
+				attempt = 0 // the audit service takes batches: don't wait longer each time
+			}
 			fr.log.Warn("file replayer: replay failed, backing off",
 				"error", err,
 				"attempt", attempt)
@@ -224,6 +234,7 @@ func (fr *FileReplayer) runLoop(ctx context.Context) {
 
 // replayFiles scans the directory for JSONL files and replays them in chronological order.
 func (fr *FileReplayer) replayFiles(ctx context.Context) error {
+	fr.progressed = false
 	entries, err := os.ReadDir(fr.directory)
 	if err != nil {
 		return fmt.Errorf(replayerErrPrefix+"read directory: %w", err)
@@ -293,6 +304,7 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 				continue // still counted: skipped on later runs, the move is tried again
 			}
 			delete(fr.fileRetries, name)
+			delete(fr.positions, name)
 			continue
 		}
 
@@ -323,8 +335,9 @@ func (fr *FileReplayer) replayFiles(ctx context.Context) error {
 			return withStuck(err, stuck)
 		}
 
-		// Successful replay — clear retry counter
+		// Successful replay — clear retry counter and position
 		delete(fr.fileRetries, name)
+		delete(fr.positions, name)
 	}
 
 	return stuck.err()
@@ -381,19 +394,69 @@ func withStuck(err error, stuck stuckFiles) error {
 // (maxQueuedEventSize, redis_queue_consumer.go).
 const maxReplayLineSize = 1 << 20
 
-// replayFile reads a single JSONL file, deserializes events, and sends them via HTTPWriter.
+// replayPosition is where the next run continues in a claimed file: after the last batch the
+// audit service answered with 202. It holds only while the file is unchanged. Nothing here writes
+// to a claimed file, but a person may repair or replace one: then it is sent from the top.
+type replayPosition struct {
+	offset  int64 // bytes sent
+	line    int   // lines read up to offset
+	events  int   // events sent
+	size    int64
+	modTime time.Time
+}
+
+// position returns where to continue in a file: its stored position, or its top.
+func (fr *FileReplayer) position(name string, info fs.FileInfo) replayPosition {
+	if pos, ok := fr.positions[name]; ok && pos.size == info.Size() && pos.modTime.Equal(info.ModTime()) {
+		return pos
+	}
+	return replayPosition{size: info.Size(), modTime: info.ModTime()}
+}
+
+// replayFile reads a single JSONL file from its position, deserializes events, and sends them
+// via HTTPWriter.
 func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
+	name := filepath.Base(filePath)
 	f, err := os.Open(filePath)
 	if err != nil {
 		return &localFailure{err: fmt.Errorf(replayerErrPrefix+"open file: %w", err)}
 	}
 	defer f.Close()
 
+	info, err := f.Stat()
+	if err != nil {
+		return &localFailure{err: fmt.Errorf(replayerErrPrefix+"stat file: %w", err)}
+	}
+	pos := fr.position(name, info)
+	if _, err := f.Seek(pos.offset, io.SeekStart); err != nil {
+		return &localFailure{err: fmt.Errorf(replayerErrPrefix+"seek file: %w", err)}
+	}
+
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxReplayLineSize)
+	read := pos.offset // end of the last line read; the scanner itself reads ahead
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		advance, token, err := bufio.ScanLines(data, atEOF)
+		read += int64(advance)
+		return advance, token, err
+	})
 	var batch []FinalAuditEvent
-	lineNum := 0
-	totalEvents := 0
+	lineNum := pos.line
+
+	send := func() error {
+		if err := fr.sendBatch(ctx, batch); err != nil {
+			return err
+		}
+		pos.offset, pos.line, pos.events = read, lineNum, pos.events+len(batch)
+		if isClaimedReplayFile(name) {
+			fr.positions[name] = pos
+		}
+		fr.log.Debug("file replayer: batch replayed",
+			"file", name,
+			"batch_size", len(batch))
+		batch = batch[:0]
+		return nil
+	}
 
 	for scanner.Scan() {
 		lineNum++
@@ -408,24 +471,19 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 		var event FinalAuditEvent
 		if err := json.Unmarshal([]byte(line), &event); err != nil {
 			fr.log.Error("file replayer: malformed JSON line, skipping",
-				"file", filepath.Base(filePath),
+				"file", name,
 				"line", lineNum,
 				"error", err)
 			continue
 		}
 
 		batch = append(batch, event)
-		totalEvents++
 
 		// Send batch when full
 		if len(batch) >= fr.batchSize {
-			if err := fr.sendBatch(ctx, batch); err != nil {
+			if err := send(); err != nil {
 				return err
 			}
-			fr.log.Debug("file replayer: batch replayed",
-				"file", filepath.Base(filePath),
-				"batch_size", len(batch))
-			batch = batch[:0]
 		}
 	}
 
@@ -435,12 +493,9 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 
 	// Send remaining events
 	if len(batch) > 0 {
-		if err := fr.sendBatch(ctx, batch); err != nil {
+		if err := send(); err != nil {
 			return err
 		}
-		fr.log.Debug("file replayer: final batch replayed",
-			"file", filepath.Base(filePath),
-			"batch_size", len(batch))
 	}
 
 	// All events sent — delete file
@@ -449,8 +504,8 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 	}
 
 	fr.log.Info("file replayer: file replayed and deleted",
-		"file", filepath.Base(filePath),
-		"events", totalEvents)
+		"file", name,
+		"events", pos.events)
 
 	return nil
 }
@@ -476,6 +531,7 @@ func (fr *FileReplayer) sendBatch(ctx context.Context, batch []FinalAuditEvent) 
 	if err != nil {
 		return writeBatchError(err)
 	}
+	fr.progressed = true
 	return nil
 }
 
@@ -503,7 +559,7 @@ func isFileFailure(err error) bool {
 
 // localFailure marks a replay error local to one file that doesn't say anything about its
 // events: it can't be opened, or can't be removed after its events were sent. Not counted; the
-// file is skipped for the run (a file that can't be removed is sent again next run).
+// file is skipped for the run (a sent file that can't be removed is only removed next run).
 type localFailure struct{ err error }
 
 func (e *localFailure) Error() string { return e.err.Error() }

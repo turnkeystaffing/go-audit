@@ -884,8 +884,8 @@ func TestFileReplay_PathFailure_StopsTheRun(t *testing.T) {
 }
 
 // A file that can't be removed after its events were sent is a local failure: not counted,
-// the run goes on, and it is sent again next run.
-func TestFileReplay_RemoveFails_SkippedNotCountedSentAgain(t *testing.T) {
+// the run goes on, and the next run only removes it (AIN-356 AC-6).
+func TestFileReplay_RemoveFails_SkippedNotCountedOnlyRemovedNextRun(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can remove in a read-only directory")
 	}
@@ -910,7 +910,7 @@ func TestFileReplay_RemoveFails_SkippedNotCountedSentAgain(t *testing.T) {
 
 	require.NoError(t, os.Chmod(dir, 0o700))
 	require.NoError(t, fr.replayFiles(context.Background()))
-	assert.Len(t, receivedIDs(srv), 4, "sent again, then removed")
+	assert.Equal(t, int32(2), srv.batchCalls.Load(), "nothing sent again")
 	assert.Empty(t, jsonlFiles(t, dir))
 }
 
