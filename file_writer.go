@@ -25,6 +25,7 @@ type FileWriter struct {
 	currentPath   string // path currentFile was opened at
 	currentSize   int64
 	currentDate   string
+	tornLine      bool // the open file may end with a half-written line (see endsTorn)
 	mu            sync.Mutex
 	lastHealthAt  time.Time        // last successful health check timestamp
 	lastHealthErr error            // cached health check result
@@ -101,7 +102,11 @@ func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) err
 
 		// Write JSON line to file
 		line := string(eventJSON) + "\n"
+		if w.tornLine {
+			line = "\n" + line // keep the event readable: the half line before it is lost anyway
+		}
 		n, err := w.currentFile.WriteString(line)
+		w.tornLine = err != nil
 		if err != nil {
 			w.invalidateHealthCache()
 			w.log.Error("Failed to write audit event to file",
@@ -190,9 +195,25 @@ func (w *FileWriter) ensureFile() error {
 		w.currentPath = filename
 		w.currentSize = stat.Size()
 		w.currentDate = dateFormat
+		w.tornLine = w.currentSize > 0 && endsTorn(filename, w.currentSize)
 	}
 
 	return nil
+}
+
+// endsTorn reports whether a file of the given size doesn't end with a line break: a crash or a
+// full disk left half a line. An event appended to it would be unreadable for the replay, which
+// skips such a line and then removes the file (AIN-356). A file that can't be read counts as torn:
+// an empty line does no harm.
+func endsTorn(path string, size int64) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	last := make([]byte, 1)
+	_, err = f.ReadAt(last, size-1)
+	return err != nil || last[0] != '\n'
 }
 
 // openFileGone reports whether currentPath no longer names currentFile: nothing is there, or
