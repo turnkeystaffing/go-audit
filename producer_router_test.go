@@ -13,7 +13,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	pkgredis "github.com/turnkeystaffing/go-redis"
 )
 
 func testProducerRouterConfig(t *testing.T) ProducerRouterConfig {
@@ -25,7 +24,7 @@ func testProducerRouterConfig(t *testing.T) ProducerRouterConfig {
 			ServiceName: "test-service",
 		},
 		TokenProvider: NewMockTokenProvider("test-token"),
-		RedisClient:   pkgredis.NewMockRedisClient(),
+		RedisClient:   newQueueRedis(),
 		FileDir:       fileDir,
 	}
 }

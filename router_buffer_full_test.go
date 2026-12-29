@@ -125,7 +125,7 @@ type fallbackCase struct {
 }
 
 func fallbackCases() map[string]fallbackCase {
-	mock, failing := pkgredis.NewMockRedisClient(), newMockRedisWithErrors()
+	mock, failing := newQueueRedis(), newMockRedisWithErrors()
 	failing.setLPushErr(errRedis)
 	return map[string]fallbackCase{
 		"to the Redis queue": {mock, func(*testing.T, string) []string {
@@ -254,6 +254,21 @@ func TestLog_BufferFillsUpDuringTheCall_WrittenToTheFallbackWithoutWaiting(t *te
 			})
 		}
 	}
+}
+
+// A caller whose context ends while it waits for buffer space, such as a canceled request, doesn't
+// cost the event: it goes to the file.
+func TestLog_CanceledWhileWaitingForBufferSpace_WrittenToTheFile(t *testing.T) {
+	p := startFullProducer(t, false, nil, nil)
+	p.Router.config.BufferSize++ // the check sees space the channel doesn't have
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+
+	event := createTestEvent()
+	require.NoError(t, p.Router.Log(ctx, event))
+	written := eventsInFiles(t, p.dir)
+	require.Len(t, written, 1)
+	assert.Contains(t, written[0], event.ID.String())
 }
 
 // A fan-out router writes an event it has no buffer space for to all writers, as before.

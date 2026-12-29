@@ -275,9 +275,10 @@ func TestFileReplay_ContinuesAfterLinesWithoutEvents(t *testing.T) {
 	require.Error(t, fr.replayFiles(context.Background()))
 	require.NoError(t, fr.replayFiles(context.Background()))
 	assert.Equal(t, []string{first.ID.String(), second.ID.String()}, sentIDs(srv.sent(), accepted))
-	assert.Equal(t, 2, strings.Count(logs.String(), "malformed JSON line, skipping"), "read again by the second run")
+	assert.Equal(t, 2, strings.Count(logs.String(), "malformed JSON line, setting it aside"), "read again by the second run")
 	assert.Equal(t, 2, strings.Count(logs.String(), " line=4 "), "with its line number in the file")
 	assert.Contains(t, logs.String(), "events=2", "the summary counts the whole file")
+	assert.Equal(t, []string{"{broken"}, setAsideLines(t, dir), "set aside once")
 }
 
 // A claimed file someone changed between two runs is sent from the top: the position no longer
@@ -348,20 +349,14 @@ func TestFileReplay_FileQuarantined_PositionDropped(t *testing.T) {
 	srv := newLimitedAuditServer(t, newReplayClock(), 0)
 	fr := newPacedReplayer(t, dir, srv)
 	fr.batchSize = 1
-	fr.maxFileRetries = 2
-	name := "audit-2026-01-01.replay-1700000000000000000.jsonl"
-	ids := writeAgedEvents(t, dir, name, 2)
-	f, err := os.OpenFile(filepath.Join(dir, name), os.O_APPEND|os.O_WRONLY, 0)
-	require.NoError(t, err)
-	_, err = f.WriteString(strings.Repeat("x", maxReplayLineSize+1))
-	require.NoError(t, err)
-	require.NoError(t, f.Close())
-	ageFile(t, filepath.Join(dir, name))
+	fr.maxFileRetries = 1
+	srv.answer = failRequest(2)
+	writeAgedEvents(t, dir, "audit-2026-01-01.replay-1700000000000000000.jsonl", 2)
 
 	require.Error(t, fr.replayFiles(context.Background()))
-	require.Error(t, fr.replayFiles(context.Background()))
-	assert.Equal(t, ids, sentIDs(srv.sent(), accepted), "the events before the unreadable line are sent once")
 	require.Len(t, fr.positions, 1)
+	makeUnreadable(fr, "audit-2026-01-01")
+	require.Error(t, fr.replayFiles(context.Background()), "counted")
 	require.NoError(t, fr.replayFiles(context.Background()))
 	assert.Empty(t, jsonlFiles(t, dir), "quarantined")
 	assert.Empty(t, fr.positions)

@@ -62,9 +62,18 @@ func (w *FileWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 	return nil
 }
 
+// partialWriteError says that only some events of a batch may not be in the file.
+type partialWriteError struct {
+	lost int
+	err  error // the first one
+}
+
+func (e *partialWriteError) Error() string { return e.err.Error() }
+func (e *partialWriteError) Unwrap() error { return e.err }
+
 // writeBatch is WriteBatch with the outcome: it returns the first error of an event that may not
-// be in the file. The router needs it when the file is an event's last place (see logBufferFull).
-// After a failed sync the events may be in the file all the same; one that is also sent another
+// be in the file, in a partialWriteError when others are. The router needs it, as the file is
+// often an event's last place (see deliver). After a failed sync the events may be in the file all the same; one that is also sent another
 // way is stored once. A failed reopen after a size rotation is only logged.
 func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) error {
 	if len(events) == 0 {
@@ -104,7 +113,7 @@ func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) err
 		// Write JSON line to file
 		line := string(eventJSON) + "\n"
 		if w.tornLine {
-			line = "\n" + line // keeps the event readable; the replay skips the half line before it
+			line = "\n" + line // keeps the event readable; the replay sets the half line before it aside
 		}
 		n, err := w.currentFile.WriteString(line)
 		w.tornLine = err != nil
@@ -135,10 +144,12 @@ func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) err
 	// Sync to disk
 	if w.currentFile != nil {
 		if err := w.currentFile.Sync(); err != nil {
+			w.invalidateHealthCache()
 			w.log.Error("Failed to sync audit log file",
 				"error", err)
 			failed(fmt.Errorf("file writer: sync file: %w", err))
 			w.tornLine = true // the disk may have taken only a part
+			successCount = 0
 		}
 	}
 
@@ -147,7 +158,27 @@ func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) err
 		"success_count", successCount,
 		"duration_ms", time.Since(start).Milliseconds())
 
+	if firstErr != nil && successCount > 0 {
+		return &partialWriteError{lost: len(events) - successCount, err: firstErr}
+	}
 	return firstErr
+}
+
+// filePath is the file for a date. With size rotation a day has several: audit-<date>.jsonl, then
+// audit-<date>.0001.jsonl and so on, each used until it reaches maxSize. The number is padded, so
+// the names sort in the order they were written in (see replayOrderKey).
+func (w *FileWriter) filePath(date string) string {
+	path := filepath.Join(w.directory, fmt.Sprintf("audit-%s.jsonl", date))
+	if w.rotation != "size" || w.maxSize <= 0 {
+		return path
+	}
+	for n := 1; ; n++ {
+		info, err := os.Stat(path)
+		if err != nil || info.Size() < w.maxSize {
+			return path // a new file, or one with room; an error shows when it is opened
+		}
+		path = filepath.Join(w.directory, fmt.Sprintf("audit-%s.%04d.jsonl", date, n))
+	}
 }
 
 // ensureFile opens the current log file or creates a new one.
@@ -180,7 +211,7 @@ func (w *FileWriter) ensureFile() error {
 
 	// Open file if not already open
 	if w.currentFile == nil {
-		filename := filepath.Join(w.directory, fmt.Sprintf("audit-%s.jsonl", dateFormat))
+		filename := w.filePath(dateFormat)
 		f, err := os.OpenFile(filename, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 		if err != nil {
 			return fmt.Errorf("failed to open audit log file: %w", err)
@@ -205,7 +236,7 @@ func (w *FileWriter) ensureFile() error {
 
 // endsTorn reports whether a file of the given size doesn't end with a line break: a crash or a
 // full disk left half a line. An event appended to it would be unreadable for the replay, which
-// skips such a line and then removes the file (AIN-356). A file that can't be read counts as torn:
+// sets such a line aside (AIN-356). A file that can't be read counts as torn:
 // an empty line does no harm.
 func endsTorn(path string, size int64) bool {
 	f, err := os.Open(path)

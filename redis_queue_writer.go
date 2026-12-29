@@ -136,13 +136,30 @@ func NewRedisQueueWriter(cfg RedisQueueWriterConfig, redisClient pkgredis.RedisC
 	}, nil
 }
 
-// queueTTLTimeout is the time the command that sets the queue's TTL has to get a connection. It runs
-// after a stored push even when the caller's context has ended (AIN-356). An answer is waited for
-// until the client's own timeout (3 s by default), or with its ContextTimeoutEnabled for this time.
-const queueTTLTimeout = time.Second
+// pushWithTTLScript pushes the events and sets the queue's TTL in one step, so events that Redis
+// stores after the writer stopped waiting for the answer expire too: they hold personal data
+// (AIN-356 AC-11). KEYS[1] is the queue, ARGV[1] the TTL in milliseconds, the rest are the events.
+// It returns the list's length, as LPUSH does. One LPUSH per event: a call from Lua takes a limited
+// number of arguments.
+const pushWithTTLScript = `local n = 0
+for i = 2, #ARGV do n = redis.call('LPUSH', KEYS[1], ARGV[i]) end
+redis.call('PEXPIRE', KEYS[1], ARGV[1])
+return n`
 
-// WriteBatch serializes events to JSON and pushes them to the Redis List via LPUSH.
-// Returns errors on failure so the AuditRouter can apply its dispatch strategy.
+// push stores the events in the queue, oldest first, and returns the list's new length. Each push
+// starts the queue's TTL again; without a QueueTTL it is left as it is.
+func (w *RedisQueueWriter) push(ctx context.Context, values []interface{}) (int64, error) {
+	if w.queueTTL <= 0 {
+		return w.redis.LPush(ctx, w.queueKey, values...)
+	}
+	ttl := max(w.queueTTL.Milliseconds(), 1) // PEXPIRE with 0 would delete the queue
+	reply, err := w.redis.Eval(ctx, pushWithTTLScript, []string{w.queueKey}, append([]interface{}{ttl}, values...)...)
+	n, _ := reply.(int64) // the noop client answers nil: nothing stored
+	return n, err
+}
+
+// WriteBatch serializes events to JSON and pushes them to the Redis List via LPUSH, setting the
+// queue's TTL in the same step. Returns errors on failure so the AuditRouter can apply its dispatch strategy.
 func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) error {
 	if len(events) == 0 {
 		return nil
@@ -188,11 +205,11 @@ func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEv
 		values[i] = data
 	}
 
-	// Push all events in a single atomic LPUSH. Redis answers with the list's new length,
+	// Push all events in a single atomic step. Redis answers with the list's new length,
 	// at least the number pushed; less means nothing was stored (go-redis's noop client, also
 	// what a lazy client falls back to when Redis is unreachable, answers 0), and the router
 	// must try the next tier instead of counting the events delivered.
-	n, err := w.redis.LPush(ctx, w.queueKey, values...)
+	n, err := w.push(ctx, values)
 	if err != nil {
 		w.invalidateHealthCache()
 		return fmt.Errorf("redis queue writer: LPUSH failed: %w", err)
@@ -206,17 +223,6 @@ func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEv
 	}
 	w.setNotStored(nil)
 	w.pushed.Store(true)
-
-	// Set TTL on queue key to bound PII retention (resets on each write). The push may have used
-	// up ctx, and the events are stored: the TTL gets its own time.
-	if w.queueTTL > 0 {
-		expireCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queueTTLTimeout)
-		defer cancel()
-		if _, expErr := w.redis.Expire(expireCtx, w.queueKey, w.queueTTL); expErr != nil {
-			w.log.Warn("redis queue writer: failed to set queue TTL",
-				"error", expErr, "queue_key", w.queueKey, "ttl", w.queueTTL)
-		}
-	}
 
 	w.log.Debug("batch written to redis queue",
 		"writer", w.Name(),

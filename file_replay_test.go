@@ -1,7 +1,6 @@
 package audit
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -41,11 +40,38 @@ func newTestAuditServer(t *testing.T) *testAuditServer {
 	return newTestAuditServerAt(t, "/health/live")
 }
 
-// writePoisonJSONL writes a file the replayer can't read: one line over maxReplayLineSize. That
-// is the only failure counted against a file (no HTTP answer is, see FileReplayer).
-func writePoisonJSONL(t *testing.T, dir, name string) {
+// writePoisonJSONL writes a file that fr opens but can't read, as on a broken disk. That is the only
+// failure counted against a file (no HTTP answer and no line in it is, see FileReplayer).
+func writePoisonJSONL(t *testing.T, fr *FileReplayer, dir, name string) {
 	t.Helper()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("x", maxReplayLineSize+1)+"\n"), 0o600))
+	writeTestJSONL(t, dir, name, []FinalAuditEvent{makeTestFinalEvent()})
+	makeUnreadable(fr, strings.TrimSuffix(name, ".jsonl"))
+}
+
+// makeUnreadable makes reading fail for the files whose name contains stem: a directory can be opened
+// but not read.
+func makeUnreadable(fr *FileReplayer, stem string) {
+	open := fr.open
+	fr.open = func(path string) (*os.File, error) {
+		if strings.Contains(filepath.Base(path), stem) {
+			return os.Open(filepath.Dir(path))
+		}
+		return open(path)
+	}
+}
+
+// setAsideLines returns the lines the replayer set aside in .failed.
+func setAsideLines(t *testing.T, dir string) []string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, ".failed", "*.lines.*.jsonl"))
+	require.NoError(t, err)
+	var lines []string
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		require.NoError(t, err)
+		lines = append(lines, strings.Fields(string(data))...)
+	}
+	return lines
 }
 
 // rejectBatch answers with the audit service's JSON error (its SendError), as it does for a
@@ -363,7 +389,7 @@ func TestFileReplayer_ReplayFile_DeserializationError(t *testing.T) {
 	err := fr.replayFile(context.Background(), filePath)
 	require.NoError(t, err)
 
-	// File should be deleted (malformed lines are skipped)
+	// File should be deleted (malformed lines are set aside)
 	_, statErr := os.Stat(filePath)
 	assert.True(t, os.IsNotExist(statErr), "file should be deleted even with bad lines")
 
@@ -760,7 +786,7 @@ func TestFileReplayer_ReplayFiles_PoisonPillMovesToFailed(t *testing.T) {
 	fr.maxFileRetries = 2 // Low threshold for test
 
 	// A file the replayer can't read: a failure of the file, so it counts toward quarantine
-	writePoisonJSONL(t, dir, "audit-poison.jsonl")
+	writePoisonJSONL(t, fr, dir, "audit-poison.jsonl")
 	oldTime := time.Now().Add(-2 * time.Minute)
 	require.NoError(t, os.Chtimes(filepath.Join(dir, "audit-poison.jsonl"), oldTime, oldTime))
 
@@ -1001,7 +1027,7 @@ func TestFileReplayer_ReplayFiles_SkipsSubdirectories(t *testing.T) {
 	assert.Equal(t, 0, len(srv.getReceivedEvents()), "subdirectory files should be ignored")
 }
 
-// --- Scanner error path (line too long, pre-buffer-increase scenario) ---
+// --- Long lines ---
 
 func TestFileReplayer_ReplayFile_LargeEvent(t *testing.T) {
 	srv := newTestAuditServer(t)
@@ -1026,20 +1052,21 @@ func TestFileReplayer_ReplayFile_LargeEvent(t *testing.T) {
 	assert.Equal(t, 1, len(received), "large event should be received")
 }
 
-func TestFileReplayer_ReplayFile_LineOfOneMiB_Fails(t *testing.T) {
+func TestFileReplayer_ReplayFile_LineOfOneMiB_SetAside(t *testing.T) {
 	srv := newTestAuditServer(t)
 	hw := newTestHTTPWriter(t, srv.server.URL)
 	dir := t.TempDir()
 	fr := newTestFileReplayer(t, dir, hw)
 
-	// 1 MiB of content plus the newline is one byte over the 1 MiB line limit (bufio.Scanner
-	// counts the newline). The size is written out, so raising the limit fails here.
+	// 1 MiB of content plus the newline is one byte over the 1 MiB line limit, which counts the
+	// newline. The size is written out, so raising the limit fails here.
 	filePath := filepath.Join(dir, "audit-too-long.jsonl")
-	require.NoError(t, os.WriteFile(filePath, []byte(strings.Repeat("x", 1<<20)+"\n"), 0o600))
+	tooLong := strings.Repeat("x", 1<<20)
+	require.NoError(t, os.WriteFile(filePath, []byte(tooLong+"\n"), 0o600))
 
-	err := fr.replayFile(context.Background(), filePath)
-	require.ErrorIs(t, err, bufio.ErrTooLong)
+	require.NoError(t, fr.replayFile(context.Background(), filePath))
 	assert.Empty(t, srv.getReceivedEvents())
+	assert.Equal(t, []string{tooLong}, setAsideLines(t, dir))
 }
 
 // --- QA Review: Poison pill continues processing subsequent files ---
@@ -1076,7 +1103,7 @@ func TestFileReplayer_PoisonPillContinuesProcessingSubsequentFiles(t *testing.T)
 	fr.maxFileRetries = 1 // Fail after 1 retry for quick quarantine
 
 	// Poison file (first alphabetically): unreadable, never sent
-	writePoisonJSONL(t, dir, "audit-2026-01-01.jsonl")
+	writePoisonJSONL(t, fr, dir, "audit-2026-01-01.jsonl")
 
 	// Good file (second alphabetically)
 	goodEvent := makeTestFinalEvent()

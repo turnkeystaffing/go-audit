@@ -273,7 +273,7 @@ func (w *HTTPWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 			return fmt.Errorf("http writer: token error: %w", err)
 		}
 
-		lastErr = w.doRequest(ctx, body, token, len(events))
+		_, lastErr = w.doRequest(ctx, body, token, len(events))
 		if lastErr == nil {
 			return nil
 		}
@@ -293,21 +293,23 @@ func (w *HTTPWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 }
 
 // writeBatchOnce sends a batch with one request, for the FileReplayer, which does its own pacing
-// and retries. Live events go through WriteBatch.
-func (w *HTTPWriter) writeBatchOnce(ctx context.Context, events []FinalAuditEvent) error {
+// and retries. It returns the indexes of the events the audit service refused in a 202. Live events
+// go through WriteBatch.
+func (w *HTTPWriter) writeBatchOnce(ctx context.Context, events []FinalAuditEvent) (refused []int, err error) {
 	body, err := w.encodeBatch(events)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	token, err := w.tokenProvider.Token(ctx)
 	if err != nil {
-		return fmt.Errorf("http writer: token error: %w", err)
+		return nil, fmt.Errorf("http writer: token error: %w", err)
 	}
-	if err := w.doRequest(ctx, body, token, len(events)); err != nil {
+	refused, err = w.doRequest(ctx, body, token, len(events))
+	if err != nil {
 		w.invalidateHealthCache()
-		return err
+		return nil, err
 	}
-	return nil
+	return refused, nil
 }
 
 // encodeBatch builds the request body for the batch endpoint.
@@ -323,11 +325,12 @@ func (w *HTTPWriter) encodeBatch(events []FinalAuditEvent) ([]byte, error) {
 	return body, nil
 }
 
-// doRequest executes a single HTTP POST to the batch endpoint.
-func (w *HTTPWriter) doRequest(ctx context.Context, body []byte, token string, eventCount int) error {
+// doRequest executes a single HTTP POST to the batch endpoint. A 202 stores the batch except for the
+// events it names as refused; their indexes are returned.
+func (w *HTTPWriter) doRequest(ctx context.Context, body []byte, token string, eventCount int) (refused []int, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.batchURL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("http writer: request creation error: %w", err)
+		return nil, fmt.Errorf("http writer: request creation error: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -335,7 +338,7 @@ func (w *HTTPWriter) doRequest(ctx context.Context, body []byte, token string, e
 
 	resp, err := w.client.Do(req)
 	if err != nil {
-		return &retryableError{err: fmt.Errorf("http writer: network error: %w", err)}
+		return nil, &retryableError{err: fmt.Errorf("http writer: network error: %w", err)}
 	}
 	defer resp.Body.Close()
 
@@ -345,7 +348,11 @@ func (w *HTTPWriter) doRequest(ctx context.Context, body []byte, token string, e
 	if resp.StatusCode == http.StatusAccepted {
 		// Parse response to check for rejections
 		var ingestionResp httpIngestionResponse
-		if err := json.Unmarshal(respBody, &ingestionResp); err == nil && ingestionResp.Rejected > 0 {
+		if err := json.Unmarshal(respBody, &ingestionResp); err != nil {
+			w.log.Warn("http writer: the audit service's 202 can't be read, counting the batch as stored",
+				"error", err,
+				"total_sent", eventCount)
+		} else if ingestionResp.Rejected > 0 {
 			attrs := []any{
 				"accepted", ingestionResp.Accepted,
 				"rejected", ingestionResp.Rejected,
@@ -358,10 +365,13 @@ func (w *HTTPWriter) doRequest(ctx context.Context, body []byte, token string, e
 					attrs = append(attrs, prefix+"event_id", e.EventID)
 				}
 				attrs = append(attrs, prefix+"retryable", e.Retryable)
+				if e.Index >= 0 && e.Index < eventCount {
+					refused = append(refused, e.Index)
+				}
 			}
 			w.log.Warn("http writer: audit service rejected some events", attrs...)
 		}
-		return nil
+		return refused, nil
 	}
 
 	// Non-2xx responses
@@ -372,15 +382,15 @@ func (w *HTTPWriter) doRequest(ctx context.Context, body []byte, token string, e
 		// 429 — extract Retry-After if present
 		if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
 			if seconds, err := strconv.Atoi(retryAfter); err == nil && seconds > 0 {
-				return &retryableError{err: statusErr, retryAfter: time.Duration(seconds) * time.Second}
+				return nil, &retryableError{err: statusErr, retryAfter: time.Duration(seconds) * time.Second}
 			}
 		}
-		return &retryableError{err: statusErr}
+		return nil, &retryableError{err: statusErr}
 	case resp.StatusCode >= 500:
-		return &retryableError{err: statusErr}
+		return nil, &retryableError{err: statusErr}
 	default:
 		// 4xx (except 429) — not retryable
-		return statusErr
+		return nil, statusErr
 	}
 }
 
