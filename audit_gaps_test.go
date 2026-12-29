@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -276,6 +278,9 @@ func TestFileWriter_SyncFails_HealthCheckedAgain(t *testing.T) {
 // whole batch counts as refused, so none is lost.
 func TestRefusedIndexes(t *testing.T) {
 	events := []FinalAuditEvent{makeTestFinalEvent(), makeTestFinalEvent(), makeTestFinalEvent()}
+	twice := []FinalAuditEvent{events[0], events[0]}
+	second := 1
+	assert.Equal(t, []int{1}, refusedIndexes(httpIngestionResponse{Rejected: 1, Errors: []httpIngestionError{{EventID: events[0].ID.String(), Index: &second}}}, twice), "the index tells two events with one ID apart")
 	at := func(i int) *int { return &i }
 	id := func(i int) string { return events[i].ID.String() }
 	for name, tc := range map[string]struct {
@@ -303,9 +308,68 @@ func TestFileReplay_ManyUnreadableLines_OneSpan(t *testing.T) {
 		spans = addSpan(spans, lineSpan{offset: 2 * i, length: 2, lines: 1})
 	}
 	assert.Equal(t, []lineSpan{{offset: 0, length: 2000, lines: 1000}}, spans)
-	saved := spans
-	_ = addSpan(spans, lineSpan{offset: 2000, length: 2, lines: 1})
-	assert.Equal(t, 1000, saved[0].lines, "a saved position keeps its own")
+}
+
+// Broken lines with blank ones between them take one span too, and a position saved after one batch
+// doesn't change with the next.
+func TestFileReplay_BrokenLinesInEveryBatch_PositionKeepsItsOwn(t *testing.T) {
+	dir := t.TempDir()
+	srv := newLimitedAuditServer(t, newReplayClock(), 0)
+	srv.answer = failRequest(3)
+	fr := newPacedReplayer(t, dir, srv)
+	fr.batchSize = 1
+	name := "audit-2026-01-01.replay-1700000000000000000.jsonl"
+	var content strings.Builder
+	for i := range 4 {
+		data, err := json.Marshal(makeTestFinalEvent())
+		require.NoError(t, err)
+		fmt.Fprintf(&content, "{a%d\n\n{b%d\n%s\n", i, i, data)
+	}
+	path := filepath.Join(dir, name)
+	require.NoError(t, os.WriteFile(path, []byte(content.String()), 0o600))
+	ageFile(t, path)
+
+	require.Error(t, fr.replayFiles(context.Background()), "the third batch fails")
+	assert.Len(t, fr.positions[name].aside, 2, "one span for each batch sent")
+	require.NoError(t, fr.replayFiles(context.Background()))
+	assert.Equal(t, []string{"{a0", "{b0", "{a1", "{b1", "{a2", "{b2", "{a3", "{b3"}, setAsideLines(t, dir))
+}
+
+// Other lines set aside under the same source name are never overwritten.
+func TestFileReplay_SetAside_KeepsEarlierLines(t *testing.T) {
+	dir := t.TempDir()
+	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, newTestAuditServer(t).server.URL))
+	path := filepath.Join(dir, "audit-2026-01-01.replay-1700000000000000000.jsonl")
+	for _, line := range []string{"{one\n", "{two\n", "{two\n"} {
+		require.NoError(t, os.WriteFile(path, []byte(line), 0o600))
+		ageFile(t, path)
+		require.NoError(t, fr.replayFiles(context.Background()))
+	}
+	assert.ElementsMatch(t, []string{"{one", "{two"}, setAsideLines(t, dir))
+}
+
+// An event Log accepts without an ID is sent, not set aside.
+func TestFileReplay_EventWithoutID_Sent(t *testing.T) {
+	dir := t.TempDir()
+	srv := newTestAuditServer(t)
+	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+	event := makeTestFinalEvent()
+	event.ID = uuid.Nil
+	require.NoError(t, event.AuditEvent.Validate())
+	writeTestJSONL(t, dir, "audit-2026-01-01.jsonl", []FinalAuditEvent{event})
+	ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
+	require.NoError(t, fr.replayFiles(context.Background()))
+	assert.Len(t, srv.getReceivedEvents(), 1)
+	assert.Empty(t, setAsideLines(t, dir))
+}
+
+// The names of size-rotated files go up also when the clock is set back.
+func TestFileWriter_SizeRotation_ClockSetBack(t *testing.T) {
+	fw, err := NewFileWriter(t.TempDir(), "size", 1, bufTestLogger(&syncBuffer{}))
+	require.NoError(t, err)
+	fw.lastStart = time.Now().Add(time.Hour).UnixNano()
+	before := filepath.Base(fw.filePath("2026-01-02"))
+	assert.Less(t, replayOrderKey(before), replayOrderKey(filepath.Base(fw.filePath("2026-01-02"))))
 }
 
 // A fan-out batch no writer stored isn't counted as processed, also without a critical writer.

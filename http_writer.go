@@ -314,7 +314,7 @@ func (w *HTTPWriter) writeBatchOnce(ctx context.Context, events []FinalAuditEven
 	return refusedIndexes(resp, events), nil
 }
 
-// refusedIndexes says which events a 202 refused: by event ID, else by index. When the answer doesn't
+// refusedIndexes says which events a 202 refused: by index when it fits the event ID, else by ID. When the answer doesn't
 // name them all, every event counts as refused: the caller keeps those, and one kept too many does no
 // harm.
 func refusedIndexes(resp httpIngestionResponse, events []FinalAuditEvent) []int {
@@ -323,11 +323,14 @@ func refusedIndexes(resp httpIngestionResponse, events []FinalAuditEvent) []int 
 	}
 	named := make(map[int]bool, len(resp.Errors))
 	for _, e := range resp.Errors {
-		i := slices.IndexFunc(events, func(event FinalAuditEvent) bool { return event.ID.String() == e.EventID })
-		if i < 0 && e.Index != nil {
+		i := -1
+		if e.Index != nil && *e.Index >= 0 && *e.Index < len(events) {
 			i = *e.Index
 		}
-		if i >= 0 && i < len(events) {
+		if e.EventID != "" && (i < 0 || events[i].ID.String() != e.EventID) {
+			i = slices.IndexFunc(events, func(event FinalAuditEvent) bool { return event.ID.String() == e.EventID })
+		}
+		if i >= 0 {
 			named[i] = true
 		}
 	}

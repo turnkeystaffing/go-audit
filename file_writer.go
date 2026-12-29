@@ -25,7 +25,8 @@ type FileWriter struct {
 	currentPath   string // path currentFile was opened at
 	currentSize   int64
 	currentDate   string
-	tornLine      bool // the open file may end with a half-written line (see endsTorn)
+	lastStart     int64 // the time in the last file name (size rotation)
+	tornLine      bool  // the open file may end with a half-written line (see endsTorn)
 	mu            sync.Mutex
 	lastHealthAt  time.Time        // last successful health check timestamp
 	lastHealthErr error            // cached health check result
@@ -180,7 +181,8 @@ func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) err
 // in (see replayOrderKey), and a name is never used again after the replayer took its file.
 func (w *FileWriter) filePath(date string) string {
 	if w.rotation == "size" {
-		date = fmt.Sprintf("%s.%d", date, time.Now().UnixNano())
+		w.lastStart = max(time.Now().UnixNano(), w.lastStart+1) // the clock may have been set back
+		date = fmt.Sprintf("%s.%d", date, w.lastStart)
 	}
 	return filepath.Join(w.directory, fmt.Sprintf("audit-%s.jsonl", date))
 }

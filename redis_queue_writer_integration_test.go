@@ -210,3 +210,22 @@ func TestRedisQueueWriter_Integration_ExpiryNotAllowed_NothingStored(t *testing.
 	require.ErrorContains(t, w.WriteBatch(ctx, []FinalAuditEvent{createTestFinalEvent()}), "expire")
 	assert.Zero(t, k.raw.LLen(ctx, k.queue).Val())
 }
+
+// A push that is refused leaves the expiry of the events already in the shared queue alone.
+func TestRedisQueueWriter_Integration_PushNotAllowed_ExpiryKept(t *testing.T) {
+	ctx := context.Background()
+	k := newSharedKeyRedis(t, 0)
+	require.NoError(t, k.raw.LPush(ctx, k.queue, "another producer's event").Err())
+	require.NoError(t, k.raw.Expire(ctx, k.queue, time.Hour).Err())
+	require.NoError(t, k.raw.Do(ctx, "ACL", "SETUSER", "nopush", "on", ">secret", "~*", "+llen", "+expire", "+eval", "+ping", "+hello", "+select", "+client").Err())
+	t.Cleanup(func() { k.raw.Do(ctx, "ACL", "DELUSER", "nopush") })
+	client := goredis.NewClient(&goredis.Options{Addr: k.raw.Options().Addr, Username: "nopush", Password: "secret"})
+	t.Cleanup(func() { _ = client.Close() })
+	cfg := withTestService(DefaultRedisQueueWriterConfig())
+	cfg.QueueKey, cfg.QueueTTL = k.queue, time.Second
+	w, err := NewRedisQueueWriter(cfg, pkgredis.NewPrefixedClient(client, "test:"), testLogger())
+	require.NoError(t, err)
+
+	require.ErrorContains(t, w.WriteBatch(ctx, []FinalAuditEvent{createTestFinalEvent()}), "lpush")
+	assert.InDelta(t, time.Hour, k.raw.TTL(ctx, k.queue).Val(), float64(time.Minute))
+}
