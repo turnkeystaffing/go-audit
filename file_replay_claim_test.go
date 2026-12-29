@@ -886,21 +886,16 @@ func TestFileReplay_PathFailure_StopsTheRun(t *testing.T) {
 // A file that can't be removed after its events were sent is a local failure: not counted,
 // the run goes on, and the next run only removes it (AIN-356 AC-6).
 func TestFileReplay_RemoveFails_SkippedNotCountedOnlyRemovedNextRun(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root can remove in a read-only directory")
-	}
 	dir := t.TempDir()
 	srv := newTestAuditServer(t)
 	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
 	first, second := makeTestFinalEvent(), makeTestFinalEvent()
-	// already claimed: no rename needed, so only the remove needs write access
 	writeTestJSONL(t, dir, "audit-2026-01-01.replay-1700000000000000000.jsonl", []FinalAuditEvent{first})
 	writeTestJSONL(t, dir, "audit-2026-01-02.replay-1700000000000000000.jsonl", []FinalAuditEvent{second})
 	for _, name := range jsonlFiles(t, dir) {
 		ageFile(t, filepath.Join(dir, name))
 	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	require.NoError(t, os.Chmod(dir, 0o500))
+	fr.remove = func(string) error { return os.ErrPermission }
 
 	err := fr.replayFiles(context.Background())
 	require.Error(t, err)
@@ -908,7 +903,7 @@ func TestFileReplay_RemoveFails_SkippedNotCountedOnlyRemovedNextRun(t *testing.T
 	assert.Equal(t, []string{first.ID.String(), second.ID.String()}, receivedIDs(srv), "the run went on to the second file")
 	assert.Empty(t, fr.fileRetries, "not counted")
 
-	require.NoError(t, os.Chmod(dir, 0o700))
+	fr.remove = os.Remove
 	require.NoError(t, fr.replayFiles(context.Background()))
 	assert.Equal(t, int32(2), srv.batchCalls.Load(), "nothing sent again")
 	assert.Empty(t, jsonlFiles(t, dir))

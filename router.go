@@ -285,11 +285,15 @@ func (r *AuditRouter) Log(ctx context.Context, event *AuditEvent) error {
 
 // bufferFullWriteTimeout limits the write to the Redis queue when Log has no buffer space and
 // another writer is left to try, so a Redis that hangs doesn't hold up the caller for each of its
-// commands. go-redis notices the limit while it waits for a free connection, but not while it waits
-// for an answer: that ends with the client's own timeout (3 s by default). So with a Redis that
-// doesn't answer the caller waits about 4 s at most; one that stores the event late and hangs then
-// adds the time for the queue's expiry (queueTTLTimeout), about as much again. If Redis stores the
-// event after all, it is in the file too and the audit service stores it once (AIN-356).
+// commands. go-redis notices the limit while it waits for a free connection. While it waits for an
+// answer it does so only with ContextTimeoutEnabled; without it (the default) the wait ends with the
+// client's ReadTimeout (3 s by default). So with a Redis that doesn't answer and a default client the
+// caller waits about 3 s, or about 4 s when it first waits for a connection. A longer ReadTimeout
+// without ContextTimeoutEnabled makes the wait longer, and so does the first connection of a lazy
+// client. A Redis that stores the event late and hangs then adds the time for the queue's expiry
+// (queueTTLTimeout), about as much again. The FileWriter writes one batch at a time, so with many
+// callers at once each also waits for the ones before it (measured: 1,000 callers, 4.8 s). If Redis
+// stores the event after all, it is in the file too and the audit service stores it once (AIN-356).
 const bufferFullWriteTimeout = time.Second
 
 // logBufferFull writes an event Log has no buffer space for on the caller's goroutine. A chain

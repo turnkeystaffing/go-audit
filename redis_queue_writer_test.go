@@ -622,7 +622,7 @@ func TestRedisQueueWriter_PushStoredAfterTheLimit_ExpirySet(t *testing.T) {
 	ttl, _ := redis.expireFor(cfg.QueueKey)
 	assert.Equal(t, cfg.QueueTTL, ttl)
 	left := redis.deadlineFor("EXPIRE")
-	assert.Positive(t, left, "go-redis doesn't send a command whose context has ended")
+	assert.Greater(t, left, 500*time.Millisecond, "enough to get a connection from a busy pool")
 	assert.LessOrEqual(t, left, time.Second)
 	assert.NotContains(t, logs.String(), "failed to set queue TTL")
 }

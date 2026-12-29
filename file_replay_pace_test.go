@@ -191,6 +191,16 @@ func TestFileReplay_FileLargerThanTheRateLimit_AllFilesSentOnceAndDeleted(t *tes
 	assert.Less(t, batches[len(batches)-1].at.Sub(start), 10*time.Minute, "Performance: 25,000 events within 10 minutes")
 }
 
+// failRequest answers 503 to the k-th request and 202 to the others.
+func failRequest(k int) func(n int) int {
+	return func(n int) int {
+		if n == k {
+			return http.StatusServiceUnavailable
+		}
+		return 0
+	}
+}
+
 // AC-4: at least one second from an answer to the next batch, also between files, after a failed
 // batch (the HTTPWriter's own quick retries would break it) and between runs.
 func TestFileReplay_AtMostOneBatchPerSecond(t *testing.T) {
@@ -198,12 +208,7 @@ func TestFileReplay_AtMostOneBatchPerSecond(t *testing.T) {
 	clock := newReplayClock()
 	srv := newLimitedAuditServer(t, clock, 0)
 	srv.latency = 300 * time.Millisecond
-	srv.answer = func(n int) int {
-		if n == 3 {
-			return http.StatusServiceUnavailable
-		}
-		return 0
-	}
+	srv.answer = failRequest(3)
 	fr := newPacedReplayer(t, dir, srv)
 	fr.httpWriter.maxRetries = 3
 	fr.checkInterval = 10 * time.Millisecond // the pause holds across runs, whatever the interval
@@ -228,12 +233,7 @@ func TestFileReplay_AtMostOneBatchPerSecond(t *testing.T) {
 func TestFileReplay_BatchFails_NextRunContinuesWithIt(t *testing.T) {
 	dir := t.TempDir()
 	srv := newLimitedAuditServer(t, newReplayClock(), 0)
-	srv.answer = func(n int) int {
-		if n == 3 {
-			return http.StatusServiceUnavailable
-		}
-		return 0
-	}
+	srv.answer = failRequest(3)
 	fr := newPacedReplayer(t, dir, srv)
 	fr.batchSize = 2
 	ids := writeAgedEvents(t, dir, "audit-2026-01-01.jsonl", 9)
@@ -256,12 +256,7 @@ func TestFileReplay_BatchFails_NextRunContinuesWithIt(t *testing.T) {
 func TestFileReplay_ContinuesAfterLinesWithoutEvents(t *testing.T) {
 	dir := t.TempDir()
 	srv := newLimitedAuditServer(t, newReplayClock(), 0)
-	srv.answer = func(n int) int {
-		if n == 2 {
-			return http.StatusServiceUnavailable
-		}
-		return 0
-	}
+	srv.answer = failRequest(2)
 	fr := newPacedReplayer(t, dir, srv)
 	logs := &syncBuffer{}
 	fr.log = bufTestLogger(logs)
@@ -314,12 +309,7 @@ func TestFileReplay_FileChangedBetweenRuns_SentFromTheTop(t *testing.T) {
 		t.Run(what, func(t *testing.T) {
 			dir := t.TempDir()
 			srv := newLimitedAuditServer(t, newReplayClock(), 0)
-			srv.answer = func(n int) int {
-				if n == 2 {
-					return http.StatusServiceUnavailable
-				}
-				return 0
-			}
+			srv.answer = failRequest(2)
 			fr := newPacedReplayer(t, dir, srv)
 			fr.batchSize = 1
 			ids := writeAgedEvents(t, dir, name, 2)
@@ -340,12 +330,7 @@ func TestFileReplay_FileChangedBetweenRuns_SentFromTheTop(t *testing.T) {
 func TestFileReplay_FileRemovedByHand_PositionDropped(t *testing.T) {
 	dir := t.TempDir()
 	srv := newLimitedAuditServer(t, newReplayClock(), 0)
-	srv.answer = func(n int) int {
-		if n == 2 {
-			return http.StatusServiceUnavailable
-		}
-		return 0
-	}
+	srv.answer = failRequest(2)
 	fr := newPacedReplayer(t, dir, srv)
 	fr.batchSize = 1
 	writeAgedEvents(t, dir, "audit-2026-01-01.replay-1700000000000000000.jsonl", 2)

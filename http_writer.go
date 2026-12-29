@@ -414,7 +414,7 @@ func (w *HTTPWriter) Shutdown(_ context.Context) error {
 
 // Health checks audit service availability via the liveness probe.
 // Results are cached for 30 seconds to avoid excessive probing.
-// Cache is invalidated on WriteBatch errors.
+// Cache is invalidated when a batch fails.
 // The mutex is NOT held during the HTTP call to avoid blocking WriteBatch.
 func (w *HTTPWriter) Health(ctx context.Context) error {
 	const healthCacheTTL = 30 * time.Second

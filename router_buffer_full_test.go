@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	goredis "github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/turnkeystaffing/go-authclient"
@@ -397,29 +398,42 @@ func freezingRedis(t *testing.T) (addr string, freeze func()) {
 }
 
 // AC-10: with the audit service and Redis both hanging, Log waits for Redis only so long, and the
-// event goes to the file. The client is built as producers build it, with Redis's own timeouts.
+// event goes to the file. One client is built as producers build it, with Redis's own timeouts; the
+// other waits longer for an answer but respects the context's deadline.
 func TestLog_BufferFullAndRedisHangsToo_InTheFileWithinFiveSeconds(t *testing.T) {
-	addr, freeze := freezingRedis(t)
-	host, port, err := net.SplitHostPort(addr)
-	require.NoError(t, err)
-	portNumber, err := strconv.Atoi(port)
-	require.NoError(t, err)
-	client, err := pkgredis.NewUniversalClient(&pkgredis.ClientConfig{Host: host, Port: portNumber, PoolSize: 5, MaxRetries: 3})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.Close() })
-	require.NoError(t, client.Ping(context.Background()).Err(), "Redis worked before")
-	freeze()
+	for name, newClient := range map[string]func(t *testing.T, addr string) goredis.UniversalClient{
+		"default timeouts": func(t *testing.T, addr string) goredis.UniversalClient {
+			host, port, err := net.SplitHostPort(addr)
+			require.NoError(t, err)
+			portNumber, err := strconv.Atoi(port)
+			require.NoError(t, err)
+			client, err := pkgredis.NewUniversalClient(&pkgredis.ClientConfig{Host: host, Port: portNumber, PoolSize: 5, MaxRetries: 3})
+			require.NoError(t, err)
+			return client
+		},
+		"long read timeout with ContextTimeoutEnabled": func(_ *testing.T, addr string) goredis.UniversalClient {
+			return goredis.NewClient(&goredis.Options{Addr: addr, ReadTimeout: 8 * time.Second, ContextTimeoutEnabled: true})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			addr, freeze := freezingRedis(t)
+			client := newClient(t, addr)
+			t.Cleanup(func() { _ = client.Close() })
+			require.NoError(t, client.Ping(context.Background()).Err(), "Redis worked before")
+			freeze()
 
-	p := startFullProducer(t, false, pkgredis.NewPrefixedClient(client, "test:"), nil)
-	event := createTestEvent()
-	start := time.Now()
-	require.NoError(t, p.Router.Log(context.Background(), event))
-	waited := time.Since(start)
-	t.Log("Log waited", waited)
-	assert.Less(t, waited, 5*time.Second)
-	written := eventsInFiles(t, p.dir)
-	require.NotEmpty(t, written)
-	assert.Contains(t, strings.Join(written, "\n"), event.ID.String())
+			p := startFullProducer(t, false, pkgredis.NewPrefixedClient(client, "test:"), nil)
+			event := createTestEvent()
+			start := time.Now()
+			require.NoError(t, p.Router.Log(context.Background(), event))
+			waited := time.Since(start)
+			t.Log("Log waited", waited)
+			assert.Less(t, waited, 5*time.Second)
+			written := eventsInFiles(t, p.dir)
+			require.NotEmpty(t, written)
+			assert.Contains(t, strings.Join(written, "\n"), event.ID.String())
+		})
+	}
 }
 
 // A Redis that is only slow still gets the event.

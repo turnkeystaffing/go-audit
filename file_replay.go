@@ -118,6 +118,8 @@ type FileReplayer struct {
 
 	now   func() time.Time                     // the clock batchPause reads (time.Now; tests control it)
 	after func(time.Duration) <-chan time.Time // waits for batchPause and between runs (time.After; tests control it)
+
+	remove func(path string) error // removes a sent file (os.Remove; tests make it fail)
 }
 
 const defaultMaxFileRetries = 10
@@ -159,6 +161,7 @@ func NewFileReplayer(cfg FileReplayConfig, httpWriter *HTTPWriter, log *slog.Log
 		batchPause:     replayBatchPause,
 		now:            time.Now,
 		after:          time.After,
+		remove:         os.Remove,
 	}, nil
 }
 
@@ -538,7 +541,7 @@ func (fr *FileReplayer) removeSent(filePath string, pos replayPosition) error {
 		delete(fr.positions, filepath.Base(filePath))
 		return &localFailure{err: errors.New(replayerErrPrefix + "file changed during its replay")}
 	}
-	if err := os.Remove(filePath); err != nil {
+	if err := fr.remove(filePath); err != nil {
 		return &localFailure{err: fmt.Errorf(replayerErrPrefix+"remove file: %w", err)}
 	}
 
