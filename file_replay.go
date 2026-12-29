@@ -212,7 +212,7 @@ func (fr *FileReplayer) runLoop(ctx context.Context) {
 
 		// Check health — note: HTTPWriter.Health() caches results for 30s.
 		// Recovery detection latency = backoff_delay + up to 30s cache staleness.
-		// Cache is invalidated when a batch fails, so normal operation is unaffected.
+		// Cache is invalidated when the request for a batch fails, so normal operation is unaffected.
 		if err := fr.httpWriter.Health(ctx); err != nil {
 			attempt++
 			fr.log.Debug("file replayer: service unhealthy, backing off",

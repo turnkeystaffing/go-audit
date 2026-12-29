@@ -598,7 +598,7 @@ func TestRedisQueueWriter_WriteBatch_SetsTTLAfterLPush(t *testing.T) {
 }
 
 // latePushRedis stores a push only when the context has ended: go-redis doesn't give up a command
-// it waits for.
+// it waits for, unless its ContextTimeoutEnabled is on.
 type latePushRedis struct{ *expireRecorder }
 
 func (c latePushRedis) Unprefixed() pkgredis.RedisClient { return c }

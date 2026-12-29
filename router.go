@@ -292,8 +292,9 @@ func (r *AuditRouter) Log(ctx context.Context, event *AuditEvent) error {
 // without ContextTimeoutEnabled makes the wait longer, and so does the first connection of a lazy
 // client. A Redis that stores the event late and hangs then adds the time for the queue's expiry
 // (queueTTLTimeout), about as much again. The FileWriter writes one batch at a time, so with many
-// callers at once each also waits for the ones before it (measured: 1,000 callers, 4.8 s). If Redis
-// stores the event after all, it is in the file too and the audit service stores it once (AIN-356).
+// callers at once each also waits for one file sync per caller before it: about 1,000 at once can take
+// more than 5 s, depending on the disk. If Redis stores the event after all, it is in the file too
+// and the audit service stores it once (AIN-356).
 const bufferFullWriteTimeout = time.Second
 
 // logBufferFull writes an event Log has no buffer space for on the caller's goroutine. A chain
