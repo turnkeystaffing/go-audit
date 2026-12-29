@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -177,10 +178,12 @@ func TestLog_BufferFullWithFanOut_CountedOnce(t *testing.T) {
 func TestFileReplay_StartAfterShutdownTimedOut_WaitsForTheOldReplay(t *testing.T) {
 	dir := t.TempDir()
 	srv := newTestAuditServer(t)
-	arrived, answer := make(chan struct{}), make(chan struct{})
+	arrived, answered := make(chan struct{}, 10), make(chan struct{})
+	answer := sync.OnceFunc(func() { close(answered) })
+	t.Cleanup(answer) // before the server closes, which waits for its handlers
 	srv.batchHandler = func(w http.ResponseWriter, _ *http.Request) {
-		close(arrived)
-		<-answer
+		arrived <- struct{}{}
+		<-answered
 		w.WriteHeader(http.StatusAccepted)
 	}
 	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
@@ -194,7 +197,7 @@ func TestFileReplay_StartAfterShutdownTimedOut_WaitsForTheOldReplay(t *testing.T
 	require.ErrorIs(t, fr.Shutdown(expired), context.Canceled)
 	require.ErrorContains(t, fr.Start(context.Background()), "still stopping")
 	require.ErrorIs(t, fr.Shutdown(expired), context.Canceled, "still not stopped")
-	close(answer)
+	answer()
 	require.NoError(t, fr.Shutdown(context.Background()), "waits for the old replay")
 	require.NoError(t, fr.Start(context.Background()))
 	require.NoError(t, fr.Shutdown(context.Background()))
