@@ -3,6 +3,7 @@ package audit
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -510,7 +511,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 			aside = addSpan(aside, spans[i])
 		}
 		pos.offset, pos.line, pos.events = read, lineNum, pos.events+len(batch)-len(refused)
-		pos.aside = append(slices.Clip(pos.aside), aside...) // a copy: a saved position may share it
+		pos.aside = append(pos.aside, aside...)
 		keep()
 		fr.log.Debug("file replayer: batch replayed",
 			"file", name,
@@ -583,7 +584,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 	}
 
 	// All events sent — delete file
-	pos.aside = append(slices.Clip(pos.aside), aside...)
+	pos.aside = append(pos.aside, aside...)
 	pos.sent = true
 	keep()
 	return fr.removeSent(filePath, pos)
@@ -639,12 +640,11 @@ func (fr *FileReplayer) setAside(filePath string, pos replayPosition) (err error
 	hash := sha256.New()
 	lines := 0
 	copyLines := func(to io.Writer) error {
-		for _, span := range pos.aside {
+		// in the file's order, and without anything between them, so the batches don't change the copy
+		spans := slices.SortedFunc(slices.Values(pos.aside), func(a, b lineSpan) int { return cmp.Compare(a.offset, b.offset) })
+		for _, span := range spans {
 			lines += span.lines
 			if _, err := io.CopyN(to, io.NewSectionReader(src, span.offset, span.length), span.length); err != nil {
-				return err
-			}
-			if _, err := to.Write([]byte("\n")); err != nil { // the last line may have no line break
 				return err
 			}
 		}

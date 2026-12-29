@@ -209,6 +209,9 @@ func TestRedisQueueWriter_Integration_ExpiryNotAllowed_NothingStored(t *testing.
 
 	require.ErrorContains(t, w.WriteBatch(ctx, []FinalAuditEvent{createTestFinalEvent()}), "expire")
 	assert.Zero(t, k.raw.LLen(ctx, k.queue).Val())
+	require.NoError(t, k.raw.LPush(ctx, k.queue, "an event without an expiry").Err())
+	require.ErrorContains(t, w.WriteBatch(ctx, []FinalAuditEvent{createTestFinalEvent()}), "expire")
+	assert.Equal(t, int64(1), k.raw.LLen(ctx, k.queue).Val(), "nothing added")
 }
 
 // A push that is refused leaves the expiry of the events already in the shared queue alone.

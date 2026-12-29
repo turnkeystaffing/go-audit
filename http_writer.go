@@ -323,15 +323,15 @@ func refusedIndexes(resp httpIngestionResponse, events []FinalAuditEvent) []int 
 	}
 	named := make(map[int]bool, len(resp.Errors))
 	for _, e := range resp.Errors {
-		i := -1
-		if e.Index != nil && *e.Index >= 0 && *e.Index < len(events) {
-			i = *e.Index
+		if e.Index != nil && *e.Index >= 0 && *e.Index < len(events) &&
+			(e.EventID == "" || events[*e.Index].ID.String() == e.EventID) {
+			named[*e.Index] = true
+			continue
 		}
-		if e.EventID != "" && (i < 0 || events[i].ID.String() != e.EventID) {
-			i = slices.IndexFunc(events, func(event FinalAuditEvent) bool { return event.ID.String() == e.EventID })
-		}
-		if i >= 0 {
-			named[i] = true
+		for i, event := range events { // every one, as an ID can be there twice
+			if e.EventID != "" && event.ID.String() == e.EventID {
+				named[i] = true
+			}
 		}
 	}
 	if len(named) < max(resp.Rejected, len(resp.Errors)) {

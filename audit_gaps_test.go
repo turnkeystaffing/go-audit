@@ -281,6 +281,7 @@ func TestRefusedIndexes(t *testing.T) {
 	twice := []FinalAuditEvent{events[0], events[0]}
 	second := 1
 	assert.Equal(t, []int{1}, refusedIndexes(httpIngestionResponse{Rejected: 1, Errors: []httpIngestionError{{EventID: events[0].ID.String(), Index: &second}}}, twice), "the index tells two events with one ID apart")
+	assert.Equal(t, []int{0, 1}, refusedIndexes(httpIngestionResponse{Rejected: 1, Errors: []httpIngestionError{{EventID: events[0].ID.String()}}}, twice), "without it both are kept")
 	at := func(i int) *int { return &i }
 	id := func(i int) string { return events[i].ID.String() }
 	for name, tc := range map[string]struct {
@@ -348,6 +349,37 @@ func TestFileReplay_SetAside_KeepsEarlierLines(t *testing.T) {
 	assert.ElementsMatch(t, []string{"{one", "{two"}, setAsideLines(t, dir))
 }
 
+// The copy doesn't depend on the batches: a new process with another batch size writes the same file.
+func TestFileReplay_SetAsideAgainInOtherBatches_OneCopy(t *testing.T) {
+	dir := t.TempDir()
+	srv := newTestAuditServer(t)
+	srv.batchHandler = func(w http.ResponseWriter, r *http.Request) { // refuses every event
+		var req httpBatchRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(httpIngestionResponse{Rejected: len(req.Events)})
+	}
+	path := filepath.Join(dir, "audit-2026-01-01.replay-1700000000000000000.jsonl")
+	var content strings.Builder
+	for range 3 {
+		data, err := json.Marshal(makeTestFinalEvent())
+		require.NoError(t, err)
+		fmt.Fprintf(&content, "%s\n{half\n", data)
+	}
+	require.NoError(t, os.WriteFile(path, []byte(content.String()), 0o600))
+	ageFile(t, path)
+	for _, batchSize := range []int{100, 1} {
+		fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+		fr.batchSize, fr.batchPause = batchSize, 0
+		fr.remove = func(string) error { return os.ErrPermission }
+		require.Error(t, fr.replayFiles(context.Background()))
+	}
+	files, err := os.ReadDir(filepath.Join(dir, ".failed"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	assert.Equal(t, strings.Fields(content.String()), setAsideLines(t, dir))
+}
+
 // An event Log accepts without an ID is sent, not set aside.
 func TestFileReplay_EventWithoutID_Sent(t *testing.T) {
 	dir := t.TempDir()
@@ -367,9 +399,9 @@ func TestFileReplay_EventWithoutID_Sent(t *testing.T) {
 func TestFileWriter_SizeRotation_ClockSetBack(t *testing.T) {
 	fw, err := NewFileWriter(t.TempDir(), "size", 1, bufTestLogger(&syncBuffer{}))
 	require.NoError(t, err)
-	fw.lastStart = time.Now().Add(time.Hour).UnixNano()
-	before := filepath.Base(fw.filePath("2026-01-02"))
-	assert.Less(t, replayOrderKey(before), replayOrderKey(filepath.Base(fw.filePath("2026-01-02"))))
+	last := time.Now().Add(time.Hour).UnixNano() // the clock was an hour ahead for the last file
+	fw.lastStart = last
+	assert.Equal(t, fmt.Sprintf("audit-2026-01-02.%d.jsonl", last+1), filepath.Base(fw.filePath("2026-01-02")))
 }
 
 // A fan-out batch no writer stored isn't counted as processed, also without a critical writer.

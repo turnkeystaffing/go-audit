@@ -142,9 +142,11 @@ func NewRedisQueueWriter(cfg RedisQueueWriterConfig, redisClient pkgredis.RedisC
 // stores after the writer stopped waiting for the answer expire too: they hold personal data
 // (AIN-356 AC-11). KEYS[1] is the queue, ARGV[1] the TTL in seconds, the rest are the events.
 // It returns the list's length, as LPUSH does. One LPUSH per event: a call from Lua takes a limited
-// number of arguments. The first EXPIRE, which does nothing to an empty queue, is for a Redis user who
-// may not run it: the script then ends before it has stored anything.
-const pushWithTTLScript = `if redis.call('LLEN', KEYS[1]) == 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+// number of arguments. For a Redis user who may not run EXPIRE it ends before it has stored anything:
+// Redis 7 can be asked, and before that an EXPIRE on an empty queue tells, which does nothing else.
+const pushWithTTLScript = `if redis.acl_check_cmd then
+  if not redis.acl_check_cmd('EXPIRE', KEYS[1], ARGV[1]) then return redis.error_reply('NOPERM no permission to run expire') end
+elseif redis.call('LLEN', KEYS[1]) == 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
 local n = 0
 for i = 2, #ARGV do n = redis.call('LPUSH', KEYS[1], ARGV[i]) end
 redis.call('EXPIRE', KEYS[1], ARGV[1])

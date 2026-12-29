@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -594,6 +595,28 @@ func TestRedisQueueWriter_WriteBatch_ExpirySetWithThePush(t *testing.T) {
 		got, _ := redis.expireFor(cfg.QueueKey)
 		assert.Equal(t, want, got)
 	}
+}
+
+// evalArgsRecorder keeps the arguments of the push script.
+type evalArgsRecorder struct {
+	queueRedis
+	args []interface{}
+}
+
+func (c *evalArgsRecorder) Unprefixed() pkgredis.RedisClient { return c }
+func (c *evalArgsRecorder) Eval(_ context.Context, _ string, _ []string, args ...interface{}) (interface{}, error) {
+	c.args = args
+	return int64(len(args) - 1), nil
+}
+
+func TestRedisQueueWriter_WriteBatch_LongestTTL_NoOverflow(t *testing.T) {
+	redis := &evalArgsRecorder{queueRedis: newQueueRedis()}
+	cfg := withTestService(DefaultRedisQueueWriterConfig())
+	cfg.QueueTTL = math.MaxInt64
+	w, err := NewRedisQueueWriter(cfg, redis, testLogger())
+	require.NoError(t, err)
+	require.NoError(t, w.WriteBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+	assert.Equal(t, int64(9223372037), redis.args[0])
 }
 
 func TestRedisQueueWriter_WriteBatch_NoTTLWhenNegative(t *testing.T) {
