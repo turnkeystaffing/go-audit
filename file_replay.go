@@ -21,6 +21,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // FileReplayConfig configures the FileReplayer for replaying buffered JSONL files via HTTPWriter.
@@ -423,8 +425,8 @@ func withStuck(err error, stuck stuckFiles) error {
 	return err
 }
 
-// maxReplayLineSize is the longest JSONL line FileReplayer reads (1 MiB, newline included:
-// bufio.Scanner needs room for it); it bounds replay memory. RedisQueueConsumer's limit is this plus 1 KiB for the service stamp
+// maxReplayLineSize is the longest JSONL line FileReplayer reads (1 MiB, newline included); it bounds
+// replay memory. RedisQueueConsumer's limit is this plus 1 KiB for the service stamp
 // (maxQueuedEventSize, redis_queue_consumer.go).
 const maxReplayLineSize = 1 << 20
 
@@ -440,8 +442,23 @@ type replayPosition struct {
 	sent   bool        // the whole file is sent, only its removal is left
 }
 
-// lineSpan is where a line is in its file.
-type lineSpan struct{ offset, length int64 }
+// lineSpan is where a line, or several in a row, are in their file.
+type lineSpan struct {
+	offset, length int64
+	lines          int
+}
+
+// addSpan adds a span, joined to the last one when it follows it directly: a file full of unreadable
+// lines takes one span, not one per line.
+func addSpan(spans []lineSpan, span lineSpan) []lineSpan {
+	if last := len(spans) - 1; last >= 0 && spans[last].offset+spans[last].length == span.offset {
+		joined := spans[last]
+		joined.length += span.length
+		joined.lines += span.lines
+		return append(spans[:last:last], joined) // a copy: a saved position may share the slice
+	}
+	return append(spans, span)
+}
 
 // holdsFor says whether info describes the file the position belongs to, unchanged.
 func (p replayPosition) holdsFor(info fs.FileInfo) bool {
@@ -492,7 +509,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 			return err
 		}
 		for _, i := range refused {
-			aside = append(aside, spans[i])
+			aside = addSpan(aside, spans[i])
 		}
 		pos.offset, pos.line, pos.events = read, lineNum, pos.events+len(batch)-len(refused)
 		pos.aside = append(pos.aside, aside...)
@@ -513,7 +530,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 		if length == 0 {
 			break
 		}
-		span := lineSpan{offset: read, length: length}
+		span := lineSpan{offset: read, length: length, lines: 1}
 		read += length
 		lineNum++
 
@@ -522,7 +539,7 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 				"file", name,
 				"line", lineNum,
 				"length", length)
-			aside = append(aside, span)
+			aside = addSpan(aside, span)
 			continue
 		}
 		line := bytes.TrimSpace(raw)
@@ -534,12 +551,16 @@ func (fr *FileReplayer) replayFile(ctx context.Context, filePath string) error {
 
 		// Deserialize using json.Unmarshal (NOT encode.FromJson — Design Decision #7, G6)
 		var event FinalAuditEvent
-		if err := json.Unmarshal(line, &event); err != nil {
+		err = json.Unmarshal(line, &event)
+		if err == nil && (event.ID == uuid.Nil || event.Action == "") {
+			err = errors.New("not an audit event") // such as null or another JSON object
+		}
+		if err != nil {
 			fr.log.Error("file replayer: malformed JSON line, setting it aside",
 				"file", name,
 				"line", lineNum,
 				"error", err)
-			aside = append(aside, span)
+			aside = addSpan(aside, span)
 			continue
 		}
 
@@ -587,29 +608,34 @@ func readLine(r *bufio.Reader) (line []byte, length int64, err error) {
 
 // setAside copies lines that couldn't be delivered (too long, not an event, or refused by the audit
 // service) into a file of their own in .failed before their file is removed, so nothing is lost and
-// the events around them are still sent (AIN-356 AC-13).
-func (fr *FileReplayer) setAside(filePath string, spans []lineSpan) (err error) {
-	src, err := os.Open(filePath)
+// the events around them are still sent (AIN-356 AC-13). The file is named after its source and the
+// source's time: a new process that replays the source again writes the same file, not a second one.
+func (fr *FileReplayer) setAside(filePath string, pos replayPosition) (err error) {
+	src, err := fr.open(filePath)
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	dest, err := fr.failedPath(filePath, ".lines")
+	dest, err := fr.failedPath(filePath, ".lines", pos.file.ModTime())
 	if err != nil {
 		return err
 	}
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	out, err := os.OpenFile(dest+".tmp", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		err = errors.Join(err, out.Close())
+		if err = errors.Join(err, out.Close()); err == nil {
+			err = os.Rename(dest+".tmp", dest)
+		}
 		if err != nil {
-			_ = os.Remove(dest) // the next run writes it again
+			_ = os.Remove(dest + ".tmp") // the next run writes it again
 		}
 	}()
-	for _, span := range spans {
-		if _, err := io.Copy(out, io.NewSectionReader(src, span.offset, span.length)); err != nil {
+	lines := 0
+	for _, span := range pos.aside {
+		lines += span.lines
+		if _, err := io.CopyN(out, io.NewSectionReader(src, span.offset, span.length), span.length); err != nil {
 			return err
 		}
 		if _, err := out.WriteString("\n"); err != nil { // the last line may have no line break
@@ -621,7 +647,7 @@ func (fr *FileReplayer) setAside(filePath string, spans []lineSpan) (err error) 
 	}
 	fr.log.Error("file replayer: lines that can't be delivered set aside",
 		"file", filepath.Base(filePath),
-		"lines", len(spans),
+		"lines", lines,
 		"in", dest)
 	return nil
 }
@@ -640,8 +666,12 @@ func (fr *FileReplayer) removeSent(filePath string, pos replayPosition) error {
 		return &localFailure{err: errors.New(replayerErrPrefix + "file changed during its replay")}
 	}
 	if len(pos.aside) > 0 {
-		if err := fr.setAside(filePath, pos.aside); err != nil {
+		if err := fr.setAside(filePath, pos); err != nil {
 			return &localFailure{err: fmt.Errorf(replayerErrPrefix+"set lines aside: %w", err)}
+		}
+		if info, err = os.Stat(filePath); err != nil || !pos.holdsFor(info) { // it took time
+			delete(fr.positions, filepath.Base(filePath))
+			return &localFailure{err: errors.New(replayerErrPrefix + "file changed during its replay")}
 		}
 		pos.aside = nil // once, also when the removal fails
 		if name := filepath.Base(filePath); isClaimedReplayFile(name) {
@@ -822,19 +852,19 @@ func (fr *FileReplayer) claimFile(path, dest string) error {
 
 // moveToFailed moves a file to a .failed subdirectory for poison pill quarantine.
 func (fr *FileReplayer) moveToFailed(filePath string) error {
-	dest, err := fr.failedPath(filePath, "")
+	dest, err := fr.failedPath(filePath, "", time.Now())
 	if err != nil {
 		return err
 	}
 	return os.Rename(filePath, dest) // a claimed file: the writer never writes to it
 }
 
-// failedPath creates the .failed subdirectory and returns a new name in it for filePath: its own name
-// with label and a timestamp, so a file set aside before isn't overwritten.
+// failedPath creates the .failed subdirectory and returns a name in it for filePath: its own name with
+// label and a time, so another file set aside before isn't overwritten.
 // Note: MkdirAll uses 0700 for new directories. If .failed/ already exists with
 // different permissions, MkdirAll succeeds without changing them. This is acceptable
 // because the parent directory is also 0700, limiting exposure.
-func (fr *FileReplayer) failedPath(filePath, label string) (string, error) {
+func (fr *FileReplayer) failedPath(filePath, label string, at time.Time) (string, error) {
 	failedDir := filepath.Join(fr.directory, ".failed")
 	if err := os.MkdirAll(failedDir, 0700); err != nil {
 		return "", fmt.Errorf("create .failed directory: %w", err)
@@ -842,7 +872,7 @@ func (fr *FileReplayer) failedPath(filePath, label string) (string, error) {
 	base := filepath.Base(filePath)
 	ext := filepath.Ext(base)
 	name := strings.TrimSuffix(base, ext)
-	return filepath.Join(failedDir, fmt.Sprintf("%s%s.%d%s", name, label, time.Now().UnixNano(), ext)), nil
+	return filepath.Join(failedDir, fmt.Sprintf("%s%s.%d%s", name, label, at.UnixNano(), ext)), nil
 }
 
 // Shutdown gracefully stops the FileReplayer. A replay in progress stops after the request it is
@@ -858,6 +888,11 @@ func (fr *FileReplayer) Shutdown(ctx context.Context) error {
 	fr.lifecycle.Unlock()
 	if done == nil {
 		return nil // never started
+	}
+	select {
+	case <-done: // stopped already, whatever ctx says
+		return nil
+	default:
 	}
 
 	select {

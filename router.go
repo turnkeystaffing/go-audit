@@ -302,6 +302,11 @@ const bufferFullWriteTimeout = time.Second
 // queue or the file takes the event, from where it still reaches the service. Only when neither
 // does, the service is the event's last chance.
 func (r *AuditRouter) logBufferFull(ctx context.Context, event *AuditEvent) error {
+	if ctx.Err() != nil { // the caller is gone, but every writer can still take the event
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), bufferFullWriteTimeout)
+		defer cancel()
+	}
 	if r.config.DispatchStrategy != DispatchChain {
 		return r.writeSync(ctx, event) // Log has validated and counted the event
 	}
@@ -371,6 +376,7 @@ func lostOf(err error, batchSize int) int {
 // trySendEvent attempts to send an event to the channel with a timeout.
 // Returns (true, nil) on success, (false, err) after a shutdown, and (false, nil) on timeout or when
 // ctx ends first: the event has no buffer space then either, and the caller writes it another way.
+// With space it is taken, also when ctx has already ended.
 // Holds sendMu.RLock to prevent Shutdown() from closing the channel mid-send.
 func (r *AuditRouter) trySendEvent(ctx context.Context, event *AuditEvent) (sent bool, err error) {
 	r.sendMu.RLock()
@@ -381,23 +387,35 @@ func (r *AuditRouter) trySendEvent(ctx context.Context, event *AuditEvent) (sent
 		return false, errors.New("audit router shut down")
 	}
 
+	entry := eventEntry{ctx: ctx, event: event}
 	select {
-	case r.eventChannel <- eventEntry{ctx: ctx, event: event}:
-		// Increment pending count and update high water mark atomically.
-		// This is race-free: pending is incremented before the worker can
-		// decrement it, so the high water mark is never underreported.
-		pending := r.bufferPending.Add(1)
-		for {
-			oldMax := r.metrics.BufferHighWater.Load()
-			if pending <= oldMax || r.metrics.BufferHighWater.CompareAndSwap(oldMax, pending) {
-				break
-			}
-		}
+	case r.eventChannel <- entry:
+		r.countPending()
+		return true, nil
+	default: // no space at the moment
+	}
+	select {
+	case r.eventChannel <- entry:
+		r.countPending()
 		return true, nil
 	case <-ctx.Done():
 		return false, nil
 	case <-time.After(100 * time.Millisecond):
 		return false, nil
+	}
+}
+
+// countPending counts an event put into the buffer.
+func (r *AuditRouter) countPending() {
+	// Increment pending count and update high water mark atomically.
+	// This is race-free: pending is incremented before the worker can
+	// decrement it, so the high water mark is never underreported.
+	pending := r.bufferPending.Add(1)
+	for {
+		oldMax := r.metrics.BufferHighWater.Load()
+		if pending <= oldMax || r.metrics.BufferHighWater.CompareAndSwap(oldMax, pending) {
+			break
+		}
 	}
 }
 
@@ -482,7 +500,7 @@ func (r *AuditRouter) logCriticalFanOut(ctx context.Context, event *AuditEvent, 
 		}
 	}
 
-	if writers := len(r.criticalWriters) + len(nonCriticalWriters); !stored && writers > 0 {
+	if writers := len(r.criticalWriters) + len(nonCriticalWriters); !stored {
 		r.metrics.EventsFailed.Add(1)
 		r.metrics.EventsLost.Add(1)
 		r.log.Error("audit event lost: all writers failed",
@@ -1024,7 +1042,7 @@ func (r *AuditRouter) processBatchFanOut(writers []AuditWriter, enrichedEvents [
 	batchSize := uint64(len(enrichedEvents))
 
 	// Track total writer failure for non-critical event loss detection (FR13)
-	if lost > 0 && len(writers) > 0 {
+	if lost > 0 {
 		r.metrics.EventsLost.Add(uint64(lost))
 		r.log.Error("non-critical audit events lost: all writers failed",
 			"batch_size", batchSize,
@@ -1034,8 +1052,10 @@ func (r *AuditRouter) processBatchFanOut(writers []AuditWriter, enrichedEvents [
 	if criticalFailed.Load() {
 		r.metrics.EventsFailed.Add(batchSize)
 	} else {
-		r.metrics.EventsProcessed.Add(batchSize)
-		r.metrics.EventsInLastInterval.Add(batchSize)
+		stored := batchSize - uint64(lost)
+		r.metrics.EventsFailed.Add(uint64(lost))
+		r.metrics.EventsProcessed.Add(stored)
+		r.metrics.EventsInLastInterval.Add(stored)
 	}
 }
 

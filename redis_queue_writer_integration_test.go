@@ -189,6 +189,24 @@ func TestRedisQueueWriter_Integration_EachPushRenewsTheExpiry(t *testing.T) {
 	require.NoError(t, k.raw.Expire(ctx, k.queue, time.Hour).Err())
 	w.queueTTL = -1
 	require.NoError(t, w.WriteBatch(ctx, event))
-	assert.LessOrEqual(t, k.raw.TTL(ctx, k.queue).Val(), time.Hour, "left as it is")
+	assert.InDelta(t, time.Hour, k.raw.TTL(ctx, k.queue).Val(), float64(time.Minute), "left as it is")
 	assert.Equal(t, int64(3), k.raw.LLen(ctx, k.queue).Val())
+}
+
+// A Redis user who may not set an expiry stores nothing: the events hold personal data, and the
+// router writes them to the file.
+func TestRedisQueueWriter_Integration_ExpiryNotAllowed_NothingStored(t *testing.T) {
+	ctx := context.Background()
+	k := newSharedKeyRedis(t, 0)
+	require.NoError(t, k.raw.Do(ctx, "ACL", "SETUSER", "noexpiry", "on", ">secret", "~*", "+llen", "+lpush", "+eval", "+ping", "+hello", "+select", "+client").Err())
+	t.Cleanup(func() { k.raw.Do(ctx, "ACL", "DELUSER", "noexpiry") })
+	client := goredis.NewClient(&goredis.Options{Addr: k.raw.Options().Addr, Username: "noexpiry", Password: "secret"})
+	t.Cleanup(func() { _ = client.Close() })
+	cfg := withTestService(DefaultRedisQueueWriterConfig())
+	cfg.QueueKey = k.queue
+	w, err := NewRedisQueueWriter(cfg, pkgredis.NewPrefixedClient(client, "test:"), testLogger())
+	require.NoError(t, err)
+
+	require.ErrorContains(t, w.WriteBatch(ctx, []FinalAuditEvent{createTestFinalEvent()}), "expire")
+	assert.Zero(t, k.raw.LLen(ctx, k.queue).Val())
 }

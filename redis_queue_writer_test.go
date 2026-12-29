@@ -581,10 +581,10 @@ func TestRedisQueueWriter_WriteBatch_SetsTTLAfterLPush(t *testing.T) {
 	// returns true for the queue key since LPush created it in listData.
 }
 
-// The expiry is set with the push, in milliseconds; a TTL below one doesn't become 0, which would
-// delete the queue.
+// The expiry is set with the push, in seconds; a TTL below one doesn't become 0, which would delete
+// the queue.
 func TestRedisQueueWriter_WriteBatch_ExpirySetWithThePush(t *testing.T) {
-	for ttl, want := range map[time.Duration]time.Duration{7 * 24 * time.Hour: 7 * 24 * time.Hour, time.Microsecond: time.Millisecond} {
+	for ttl, want := range map[time.Duration]time.Duration{7 * 24 * time.Hour: 7 * 24 * time.Hour, time.Microsecond: time.Second} {
 		redis := newExpireRecorder()
 		cfg := withTestService(DefaultRedisQueueWriterConfig())
 		cfg.QueueTTL = ttl

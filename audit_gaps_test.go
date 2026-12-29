@@ -19,7 +19,7 @@ import (
 // AIN-356 AC-13 to AC-16: undeliverable lines, failed writes, restarts and size rotation.
 
 // Lines that can't be delivered are kept in .failed, once, and every other event of the file is sent:
-// a line over 1 MiB, one that isn't an event, and an event the audit service refuses.
+// a line over 1 MiB, ones that aren't events, and an event the audit service refuses.
 func TestFileReplay_UndeliverableLines_SetAsideAndTheOthersSent(t *testing.T) {
 	dir := t.TempDir()
 	srv := newTestAuditServer(t)
@@ -32,7 +32,7 @@ func TestFileReplay_UndeliverableLines_SetAsideAndTheOthersSent(t *testing.T) {
 		for i, e := range req.Events {
 			if e.EventID == refused.ID.String() {
 				resp.Rejected++
-				resp.Errors = append(resp.Errors, httpIngestionError{Index: i, EventID: e.EventID, Reason: "metadata: too long"})
+				resp.Errors = append(resp.Errors, httpIngestionError{Index: &i, EventID: e.EventID, Reason: "metadata: too long"})
 				continue
 			}
 			resp.Accepted++
@@ -48,19 +48,19 @@ func TestFileReplay_UndeliverableLines_SetAsideAndTheOthersSent(t *testing.T) {
 	}
 	tooLong := strings.Repeat("x", maxReplayLineSize)
 	path := filepath.Join(dir, "audit-2026-01-01.jsonl")
-	require.NoError(t, os.WriteFile(path, []byte(strings.Join([]string{line(good), tooLong, line(refused), "{half", line(last)}, "\n")), 0o600))
+	require.NoError(t, os.WriteFile(path, []byte(strings.Join([]string{line(good), tooLong, line(refused), "{half", "null", `{"other":1}`, line(last)}, "\n")), 0o600))
 	ageFile(t, path)
 
 	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
-	fr.remove = func(string) error { return os.ErrPermission } // the next run must not set them aside again
+	fr.remove = func(string) error { return os.ErrPermission } // then neither the next run nor a new
+	require.Error(t, fr.replayFiles(context.Background()))     // process may set them aside again
 	require.Error(t, fr.replayFiles(context.Background()))
-	fr.remove = os.Remove
+	assert.Equal(t, []string{good.ID.String(), last.ID.String()}, stored)
+	fr = newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
 	require.NoError(t, fr.replayFiles(context.Background()))
 
-	assert.Equal(t, []string{good.ID.String(), last.ID.String()}, stored)
 	aside := setAsideLines(t, dir)
-	require.Len(t, aside, 3)
-	assert.ElementsMatch(t, []string{tooLong, line(refused), "{half"}, aside)
+	assert.ElementsMatch(t, []string{tooLong, line(refused), "{half", "null", `{"other":1}`}, aside)
 	assert.Empty(t, jsonlFiles(t, dir))
 }
 
@@ -203,8 +203,9 @@ func TestFileReplay_StartAfterShutdownTimedOut_WaitsForTheOldReplay(t *testing.T
 	require.NoError(t, fr.Shutdown(context.Background()))
 }
 
-// Size rotation starts a new file when one is full, and goes on in the last one after a restart.
-func TestFileWriter_SizeRotation_StartsNewFiles(t *testing.T) {
+// Size rotation starts a new file when one is full. The files are replayed in the order they were
+// written, also when an earlier one was taken before the writer goes on or starts again.
+func TestFileWriter_SizeRotation_ReplayedInOrder(t *testing.T) {
 	dir := t.TempDir()
 	newWriter := func() *FileWriter {
 		fw, err := NewFileWriter(dir, "size", 1000, bufTestLogger(&syncBuffer{}))
@@ -213,28 +214,53 @@ func TestFileWriter_SizeRotation_StartsNewFiles(t *testing.T) {
 		return fw
 	}
 	fw := newWriter()
-	want := 0
-	for range 12 {
-		require.NoError(t, fw.writeBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
-		want++
+	var want []string
+	write := func(n int) {
+		batch := make([]FinalAuditEvent, n)
+		for i := range batch {
+			batch[i] = makeTestFinalEvent()
+			want = append(want, batch[i].ID.String())
+		}
+		require.NoError(t, fw.writeBatch(context.Background(), batch))
 	}
-	require.NoError(t, fw.Shutdown(context.Background()))
+	write(12)
 	files := jsonlFiles(t, dir)
 	require.Greater(t, len(files), 2)
-	total := 0
 	for _, name := range files {
 		info, err := os.Stat(filepath.Join(dir, name))
 		require.NoError(t, err)
-		assert.Less(t, info.Size(), int64(2500), "%s: full after one event over the limit", name)
-		total += len(eventIDsInFile(t, filepath.Join(dir, name)))
+		assert.Less(t, info.Size(), int64(2500), "full after one event over the limit")
 	}
-	assert.Equal(t, want, total)
 
-	fw = newWriter()
-	require.NoError(t, fw.writeBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+	srv := newLimitedAuditServer(t, newReplayClock(), 0)
+	srv.answer = failRequest(2)
+	fr := newPacedReplayer(t, dir, srv)
+	age := func() {
+		for _, name := range jsonlFiles(t, dir) {
+			ageFile(t, filepath.Join(dir, name))
+		}
+	}
+	age()
+	require.Error(t, fr.replayFiles(context.Background()), "only the first file is sent")
+	write(4)
 	require.NoError(t, fw.Shutdown(context.Background()))
-	assert.LessOrEqual(t, len(jsonlFiles(t, dir)), len(files)+1)
-	assert.Less(t, replayOrderKey("audit-2026-01-02.jsonl"), replayOrderKey("audit-2026-01-02.0001.jsonl"), "replayed in the order written")
+	fw = newWriter()
+	write(1)
+	require.NoError(t, fw.Shutdown(context.Background()))
+	age()
+	require.NoError(t, fr.replayFiles(context.Background()))
+	assert.Equal(t, want, sentIDs(srv.sent(), accepted))
+	assert.Empty(t, jsonlFiles(t, dir))
+}
+
+// A file that fills up inside a batch is synced before it is closed: its events are lost when that fails.
+func TestFileWriter_SizeRotation_SyncFails_Reported(t *testing.T) {
+	fw, err := NewFileWriter(t.TempDir(), "size", 1, bufTestLogger(&syncBuffer{}))
+	require.NoError(t, err)
+	breakSync(t, fw)
+	err = fw.writeBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent(), makeTestFinalEvent()})
+	require.ErrorContains(t, err, "sync file")
+	assert.Equal(t, 1, lostOf(err, 2), "the second event is in a new file")
 }
 
 // A failed sync makes the next Health check the directory again.
@@ -244,4 +270,111 @@ func TestFileWriter_SyncFails_HealthCheckedAgain(t *testing.T) {
 	breakSync(t, fw)
 	require.ErrorContains(t, fw.writeBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}), "sync file")
 	assert.True(t, fw.lastHealthAt.IsZero())
+}
+
+// The audit service names a refused event by its ID or its index. When it doesn't name them all, the
+// whole batch counts as refused, so none is lost.
+func TestRefusedIndexes(t *testing.T) {
+	events := []FinalAuditEvent{makeTestFinalEvent(), makeTestFinalEvent(), makeTestFinalEvent()}
+	at := func(i int) *int { return &i }
+	id := func(i int) string { return events[i].ID.String() }
+	for name, tc := range map[string]struct {
+		answer httpIngestionResponse
+		want   []int
+	}{
+		"none":              {httpIngestionResponse{Accepted: 3}, nil},
+		"by ID":             {httpIngestionResponse{Rejected: 1, Errors: []httpIngestionError{{EventID: id(1)}}}, []int{1}},
+		"ID before index":   {httpIngestionResponse{Rejected: 1, Errors: []httpIngestionError{{EventID: id(2), Index: at(0)}}}, []int{2}},
+		"by index":          {httpIngestionResponse{Rejected: 2, Errors: []httpIngestionError{{Index: at(2)}, {Index: at(0)}}}, []int{0, 2}},
+		"not named":         {httpIngestionResponse{Rejected: 1}, []int{0, 1, 2}},
+		"no index":          {httpIngestionResponse{Rejected: 1, Errors: []httpIngestionError{{Reason: "x"}}}, []int{0, 1, 2}},
+		"same index twice":  {httpIngestionResponse{Rejected: 2, Errors: []httpIngestionError{{Index: at(0)}, {Index: at(0)}}}, []int{0, 1, 2}},
+		"out of range":      {httpIngestionResponse{Rejected: 1, Errors: []httpIngestionError{{Index: at(3)}}}, []int{0, 1, 2}},
+		"error not counted": {httpIngestionResponse{Errors: []httpIngestionError{{Index: at(1)}}}, []int{1}},
+	} {
+		t.Run(name, func(t *testing.T) { assert.Equal(t, tc.want, refusedIndexes(tc.answer, events)) })
+	}
+}
+
+// Unreadable lines in a row take one span, however many there are, and are all kept.
+func TestFileReplay_ManyUnreadableLines_OneSpan(t *testing.T) {
+	var spans []lineSpan
+	for i := range int64(1000) {
+		spans = addSpan(spans, lineSpan{offset: 2 * i, length: 2, lines: 1})
+	}
+	assert.Equal(t, []lineSpan{{offset: 0, length: 2000, lines: 1000}}, spans)
+	saved := spans
+	_ = addSpan(spans, lineSpan{offset: 2000, length: 2, lines: 1})
+	assert.Equal(t, 1000, saved[0].lines, "a saved position keeps its own")
+}
+
+// A fan-out batch no writer stored isn't counted as processed, also without a critical writer.
+func TestProcessBatchFanOut_NoWriterStoresIt_NotProcessed(t *testing.T) {
+	router := NewAuditRouter(createTestConfig(), bufTestLogger(&syncBuffer{}), testNoopRedis())
+	first, second := newFailingWriter("first"), newFailingWriter("second")
+	router.RegisterWriter(first, false)
+	router.RegisterWriter(second, false)
+	require.NoError(t, router.Start(context.Background()))
+	t.Cleanup(func() { _ = router.Shutdown(context.Background()) })
+	router.processBatchFanOut([]AuditWriter{first, second}, []FinalAuditEvent{makeTestFinalEvent(), makeTestFinalEvent()})
+	assert.Equal(t, uint64(2), router.metrics.EventsLost.Load())
+	assert.Equal(t, uint64(2), router.metrics.EventsFailed.Load())
+	assert.Zero(t, router.metrics.EventsProcessed.Load())
+}
+
+// A canceled caller's event still reaches Redis, and with buffer space it is always taken.
+func TestLog_ContextEnded_RedisAndBufferStillTakeIt(t *testing.T) {
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	redis := newExpireRecorder() // refuses a command on an ended context, as a real client does
+	p := startFullProducer(t, true, redis, nil)
+	require.NoError(t, p.Router.Log(ended, createTestEvent()))
+	assert.Len(t, redis.GetListData(DefaultRedisQueueWriterConfig().QueueKey), 1)
+	assert.Empty(t, eventsInFiles(t, p.dir))
+
+	router := NewAuditRouter(createChainTestConfig(), bufTestLogger(&syncBuffer{}), testNoopRedis())
+	router.started.Store(true) // no worker and no writer: only the buffer can take it
+	for range 50 {
+		require.NoError(t, router.Log(ended, createTestEvent()))
+	}
+	assert.Equal(t, 50, router.BufferLen())
+}
+
+// A second Shutdown of a stopped replayer succeeds, also when its context has ended.
+func TestFileReplay_ShutdownAgain_Succeeds(t *testing.T) {
+	fr := newTestFileReplayer(t, t.TempDir(), newTestHTTPWriter(t, newTestAuditServer(t).server.URL))
+	require.NoError(t, fr.Start(context.Background()))
+	require.NoError(t, fr.Shutdown(context.Background()))
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 50 {
+		require.NoError(t, fr.Shutdown(ended))
+	}
+}
+
+// A file replaced while its lines are set aside is kept: it may hold new events.
+func TestFileReplay_FileReplacedWhileSettingAside_Kept(t *testing.T) {
+	dir := t.TempDir()
+	srv := newTestAuditServer(t)
+	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
+	path := filepath.Join(dir, "audit-2026-01-01.replay-1700000000000000000.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte("{half\n"), 0o600))
+	ageFile(t, path)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	fr.positions[filepath.Base(path)] = replayPosition{file: info, sent: true, aside: []lineSpan{{0, 6, 1}}}
+	event := makeTestFinalEvent()
+	fr.open = func(name string) (*os.File, error) { // opened to copy the line, then replaced
+		f, err := os.Open(name)
+		writeTestJSONL(t, dir, filepath.Base(path)+".new", []FinalAuditEvent{event})
+		require.NoError(t, os.Rename(path+".new", path))
+		ageFile(t, path)
+		return f, err
+	}
+
+	require.ErrorContains(t, fr.replayFiles(context.Background()), "file changed during its replay")
+	fr.open = os.Open
+	require.NoError(t, fr.replayFiles(context.Background()))
+	assert.Equal(t, []string{event.ID.String()}, receivedIDs(srv), "the new file is sent")
+	assert.Equal(t, []string{"{half"}, setAsideLines(t, dir))
 }

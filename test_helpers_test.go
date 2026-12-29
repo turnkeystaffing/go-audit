@@ -45,7 +45,7 @@ func evalPush(ctx context.Context, c pkgredis.RedisClient, script string, keys [
 	if err != nil {
 		return nil, err
 	}
-	if _, err := c.Expire(ctx, keys[0], time.Duration(args[0].(int64))*time.Millisecond); err != nil {
+	if _, err := c.Expire(ctx, keys[0], time.Duration(args[0].(int64))*time.Second); err != nil {
 		return nil, err
 	}
 	return n, nil

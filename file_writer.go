@@ -74,7 +74,7 @@ func (e *partialWriteError) Unwrap() error { return e.err }
 // writeBatch is WriteBatch with the outcome: it returns the first error of an event that may not
 // be in the file, in a partialWriteError when others are. The router needs it, as the file is
 // often an event's last place (see deliver). After a failed sync the events may be in the file all the same; one that is also sent another
-// way is stored once. A failed reopen after a size rotation is only logged.
+// way is stored once.
 func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) error {
 	if len(events) == 0 {
 		return nil
@@ -84,12 +84,24 @@ func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) err
 	defer w.mu.Unlock()
 
 	start := time.Now()
-	successCount := 0
+	successCount := 0 // events written, less those of a failed sync
+	unsynced := 0     // events in the open file since its last sync
 	var firstErr error
 	failed := func(err error) {
 		if firstErr == nil {
 			firstErr = err
 		}
+	}
+	sync := func() {
+		if err := w.currentFile.Sync(); err != nil {
+			w.invalidateHealthCache()
+			w.log.Error("Failed to sync audit log file",
+				"error", err)
+			failed(fmt.Errorf("file writer: sync file: %w", err))
+			w.tornLine = true // the disk may have taken only a part
+			successCount -= unsynced
+		}
+		unsynced = 0
 	}
 
 	// Ensure file is open and check rotation
@@ -110,6 +122,16 @@ func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) err
 			continue
 		}
 
+		if w.currentFile == nil { // the event before this one filled the file
+			if err := w.ensureFile(); err != nil {
+				w.invalidateHealthCache()
+				w.log.Error("Failed to ensure audit log file after rotation",
+					"error", err)
+				failed(fmt.Errorf("file writer: open file: %w", err))
+				continue
+			}
+		}
+
 		// Write JSON line to file
 		line := string(eventJSON) + "\n"
 		if w.tornLine {
@@ -128,29 +150,18 @@ func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) err
 
 		w.currentSize += int64(n)
 		successCount++
+		unsynced++
 
-		// Check size rotation
+		// Check size rotation: the next event opens a new file
 		if w.rotation == "size" && w.currentSize >= w.maxSize {
+			sync()
 			w.closeCurrent()
-			// Reopen file after rotation to continue writing
-			if err := w.ensureFile(); err != nil {
-				w.log.Error("Failed to ensure audit log file after rotation",
-					"error", err)
-				continue
-			}
 		}
 	}
 
 	// Sync to disk
 	if w.currentFile != nil {
-		if err := w.currentFile.Sync(); err != nil {
-			w.invalidateHealthCache()
-			w.log.Error("Failed to sync audit log file",
-				"error", err)
-			failed(fmt.Errorf("file writer: sync file: %w", err))
-			w.tornLine = true // the disk may have taken only a part
-			successCount = 0
-		}
+		sync()
 	}
 
 	w.log.Debug("Wrote audit events to file",
@@ -164,21 +175,14 @@ func (w *FileWriter) writeBatch(_ context.Context, events []FinalAuditEvent) err
 	return firstErr
 }
 
-// filePath is the file for a date. With size rotation a day has several: audit-<date>.jsonl, then
-// audit-<date>.0001.jsonl and so on, each used until it reaches maxSize. The number is padded, so
-// the names sort in the order they were written in (see replayOrderKey).
+// filePath is the file for a date. With size rotation a day has several, each named after the time it
+// was started (audit-<date>.<unix nanos>.jsonl): the names sort in the order the files were written
+// in (see replayOrderKey), and a name is never used again after the replayer took its file.
 func (w *FileWriter) filePath(date string) string {
-	path := filepath.Join(w.directory, fmt.Sprintf("audit-%s.jsonl", date))
-	if w.rotation != "size" || w.maxSize <= 0 {
-		return path
+	if w.rotation == "size" {
+		date = fmt.Sprintf("%s.%d", date, time.Now().UnixNano())
 	}
-	for n := 1; ; n++ {
-		info, err := os.Stat(path)
-		if err != nil || info.Size() < w.maxSize {
-			return path // a new file, or one with room; an error shows when it is opened
-		}
-		path = filepath.Join(w.directory, fmt.Sprintf("audit-%s.%04d.jsonl", date, n))
-	}
+	return filepath.Join(w.directory, fmt.Sprintf("audit-%s.jsonl", date))
 }
 
 // ensureFile opens the current log file or creates a new one.
