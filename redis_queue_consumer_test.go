@@ -7,11 +7,12 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,33 +22,63 @@ import (
 	pkgredis "github.com/turnkeystaffing/go-redis"
 )
 
-// mockAuditLogger implements AuditLogger for tests.
-type mockAuditLogger struct {
+// fakeStore is an EventStore: like the audit service's, it skips events it already has and can
+// refuse events by their action.
+type fakeStore struct {
 	mu     sync.Mutex
 	events []*AuditEvent
-	logErr error // if set, Log() returns this error
+	calls  int
+	err    error           // while set, Store fails and stores nothing
+	refuse map[string]bool // actions of events that can never be stored
+	onCall func()          // runs at the start of each Store
 }
 
-func (m *mockAuditLogger) Log(_ context.Context, event *AuditEvent) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.logErr != nil {
-		return m.logErr
+func (s *fakeStore) Store(_ context.Context, events []*AuditEvent) (refused []int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	if s.onCall != nil {
+		s.onCall()
 	}
-	m.events = append(m.events, event)
-	return nil
+	if s.err != nil {
+		return nil, s.err
+	}
+	for i, event := range events {
+		if s.refuse[event.Action] {
+			refused = append(refused, i)
+			continue
+		}
+		if !slices.ContainsFunc(s.events, func(e *AuditEvent) bool { return e.ID == event.ID }) {
+			s.events = append(s.events, event)
+		}
+	}
+	return refused, nil
 }
 
-func (m *mockAuditLogger) LogCritical(_ context.Context, event *AuditEvent) error {
-	return m.Log(context.Background(), event)
+func (s *fakeStore) setErr(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.err = err
 }
 
-func (m *mockAuditLogger) getEvents() []*AuditEvent {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	result := make([]*AuditEvent, len(m.events))
-	copy(result, m.events)
-	return result
+func (s *fakeStore) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+func (s *fakeStore) getEvents() []*AuditEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.events)
+}
+
+func (s *fakeStore) actions() []string {
+	var actions []string
+	for _, event := range s.getEvents() {
+		actions = append(actions, event.Action)
+	}
+	return actions
 }
 
 // syncBuffer is a thread-safe bytes.Buffer for use with slog in concurrent tests.
@@ -78,19 +109,27 @@ func bufTestLogger(buf *syncBuffer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
+// drainBatch reads and handles one batch, from the oldest entry on.
+func drainBatch(t *testing.T, c *RedisQueueConsumer) {
+	t.Helper()
+	_, err := c.drainBatch(context.Background())
+	require.NoError(t, err)
+}
+
 func defaultTestConfig() RedisQueueConsumerConfig {
 	return RedisQueueConsumerConfig{
 		QueueKey:     "test:queue",
-		BRPOPTimeout: 50 * time.Millisecond,
+		PollInterval: 50 * time.Millisecond,
 	}
 }
 
-func pushEvent(t *testing.T, client *pkgredis.MockRedisClient, key string, event *AuditEvent) {
+func pushEvent(t *testing.T, client pkgredis.RedisClient, key string, event *AuditEvent) {
 	t.Helper()
 	finalEvent := FinalAuditEvent{
 		AuditEvent: *event,
 		EnrichedAt: time.Now(),
 	}
+	finalEvent.ID = uuid.New()
 	// Producers stamp metadata.service (RedisQueueWriter); do the same unless the test set one.
 	if _, ok := finalEvent.ContextData["service"]; !ok {
 		finalEvent.ContextData = map[string]interface{}{"service": testServiceName}
@@ -106,26 +145,26 @@ func pushEvent(t *testing.T, client *pkgredis.MockRedisClient, key string, event
 
 func TestNewRedisQueueConsumer_NilRedisClient_Panics(t *testing.T) {
 	assert.PanicsWithValue(t, "NewRedisQueueConsumer: redisClient cannot be nil", func() {
-		NewRedisQueueConsumer(defaultTestConfig(), nil, &mockAuditLogger{}, bufTestLogger(nil))
+		NewRedisQueueConsumer(defaultTestConfig(), nil, &fakeStore{}, bufTestLogger(nil))
 	})
 }
 
-func TestNewRedisQueueConsumer_NilRouter_Panics(t *testing.T) {
-	assert.PanicsWithValue(t, "NewRedisQueueConsumer: router cannot be nil", func() {
-		NewRedisQueueConsumer(defaultTestConfig(), pkgredis.NewMockRedisClient(), nil, bufTestLogger(nil))
+func TestNewRedisQueueConsumer_NilStore_Panics(t *testing.T) {
+	assert.PanicsWithValue(t, "NewRedisQueueConsumer: store cannot be nil", func() {
+		NewRedisQueueConsumer(defaultTestConfig(), newListRedis(), nil, bufTestLogger(nil))
 	})
 }
 
 func TestNewRedisQueueConsumer_NilLogger_Panics(t *testing.T) {
 	assert.PanicsWithValue(t, "NewRedisQueueConsumer: log cannot be nil", func() {
-		NewRedisQueueConsumer(defaultTestConfig(), pkgredis.NewMockRedisClient(), &mockAuditLogger{}, nil)
+		NewRedisQueueConsumer(defaultTestConfig(), newListRedis(), &fakeStore{}, nil)
 	})
 }
 
 func TestRedisQueueConsumer_StartShutdown_HappyPath(t *testing.T) {
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(nil))
+	client := newListRedis()
+	store := &fakeStore{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil))
 
 	ctx := context.Background()
 	err := consumer.Start(ctx)
@@ -136,9 +175,9 @@ func TestRedisQueueConsumer_StartShutdown_HappyPath(t *testing.T) {
 }
 
 func TestRedisQueueConsumer_DoubleStart_ReturnsError(t *testing.T) {
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(nil))
+	client := newListRedis()
+	store := &fakeStore{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil))
 
 	ctx := context.Background()
 	err := consumer.Start(ctx)
@@ -151,9 +190,9 @@ func TestRedisQueueConsumer_DoubleStart_ReturnsError(t *testing.T) {
 }
 
 func TestRedisQueueConsumer_DoubleShutdown_Idempotent(t *testing.T) {
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(nil))
+	client := newListRedis()
+	store := &fakeStore{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil))
 
 	ctx := context.Background()
 	err := consumer.Start(ctx)
@@ -168,9 +207,9 @@ func TestRedisQueueConsumer_DoubleShutdown_Idempotent(t *testing.T) {
 }
 
 func TestRedisQueueConsumer_DrainOne_ValidEvent(t *testing.T) {
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(nil))
+	client := newListRedis()
+	store := &fakeStore{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil))
 
 	event := &AuditEvent{
 		Action:       "test.action",
@@ -184,22 +223,22 @@ func TestRedisQueueConsumer_DrainOne_ValidEvent(t *testing.T) {
 
 	// Wait for the consumer to drain the event
 	require.Eventually(t, func() bool {
-		return len(router.getEvents()) >= 1
+		return len(store.getEvents()) >= 1
 	}, 2*time.Second, 10*time.Millisecond)
 
 	consumer.Shutdown(ctx) //nolint:errcheck
 
-	events := router.getEvents()
+	events := store.getEvents()
 	require.Len(t, events, 1)
 	assert.Equal(t, "test.action", events[0].Action)
 	assert.Equal(t, "test.resource", events[0].ResourceType)
 }
 
 func TestRedisQueueConsumer_DrainOne_MalformedJSON(t *testing.T) {
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{}
+	client := newListRedis()
+	store := &fakeStore{}
 	logBuf := &syncBuffer{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(logBuf))
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(logBuf))
 
 	// Push invalid JSON
 	_, err := client.LPush(context.Background(), "test:queue", "not-valid-json{{{")
@@ -216,61 +255,16 @@ func TestRedisQueueConsumer_DrainOne_MalformedJSON(t *testing.T) {
 
 	consumer.Shutdown(ctx) //nolint:errcheck
 
-	// No events routed — malformed was skipped
-	assert.Empty(t, router.getEvents())
+	// No events stored — malformed was skipped
+	assert.Empty(t, store.getEvents())
 	// Error was logged
-	assert.Contains(t, logBuf.String(), "malformed event")
-}
-
-func TestRedisQueueConsumer_DrainOne_BRPopTimeout(t *testing.T) {
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{}
-	logBuf := &syncBuffer{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(logBuf))
-
-	ctx := context.Background()
-	err := consumer.Start(ctx)
-	require.NoError(t, err)
-
-	// Assert no "brpop error" log appears over 150ms of empty-queue BRPOP cycles.
-	// Uses require.Never instead of time.Sleep per project test rules.
-	require.Never(t, func() bool {
-		return strings.Contains(logBuf.String(), "brpop error")
-	}, 150*time.Millisecond, 10*time.Millisecond)
-
-	consumer.Shutdown(ctx) //nolint:errcheck
-
-	// No events routed
-	assert.Empty(t, router.getEvents())
-}
-
-func TestRedisQueueConsumer_DrainOne_RouterLogError(t *testing.T) {
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{logErr: errors.New("router failure")}
-	logBuf := &syncBuffer{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(logBuf))
-
-	event := &AuditEvent{Action: "test.action", ResourceType: "test.resource"}
-	pushEvent(t, client, "test:queue", event)
-
-	ctx := context.Background()
-	err := consumer.Start(ctx)
-	require.NoError(t, err)
-
-	// Wait for the consumer to process the event
-	require.Eventually(t, func() bool {
-		return logBuf.String() != "" && len(client.GetListData("test:queue")) == 0
-	}, 2*time.Second, 10*time.Millisecond)
-
-	consumer.Shutdown(ctx) //nolint:errcheck
-
-	assert.Contains(t, logBuf.String(), "failed to route event")
+	assert.Contains(t, logBuf.String(), "entry removed")
 }
 
 func TestRedisQueueConsumer_ContextCancellation(t *testing.T) {
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(nil))
+	client := newListRedis()
+	store := &fakeStore{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	err := consumer.Start(ctx)
@@ -286,10 +280,10 @@ func TestRedisQueueConsumer_ContextCancellation(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond)
 }
 
-func TestRedisQueueConsumer_ShutdownInterruptsBRPOP(t *testing.T) {
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(nil))
+func TestRedisQueueConsumer_ShutdownInterruptsTheWait(t *testing.T) {
+	client := newListRedis()
+	store := &fakeStore{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil))
 
 	ctx := context.Background()
 	err := consumer.Start(ctx)
@@ -300,17 +294,15 @@ func TestRedisQueueConsumer_ShutdownInterruptsBRPOP(t *testing.T) {
 	require.NoError(t, err)
 	elapsed := time.Since(start)
 
-	// Shutdown should complete within a reasonable time (BRPOP timeout + margin)
+	// Shutdown should complete within a reasonable time (the wait for new events is cut short)
 	assert.Less(t, elapsed, 5*time.Second)
 }
 
 func TestRedisQueueConsumer_PanicRecovery(t *testing.T) {
-	client := pkgredis.NewMockRedisClient()
+	client := newListRedis()
 	logBuf := &syncBuffer{}
 
-	// Create a router that panics
-	panicRouter := &panicAuditLogger{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, panicRouter, bufTestLogger(logBuf))
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, panicStore{}, bufTestLogger(logBuf))
 
 	event := &AuditEvent{Action: "panic.trigger", ResourceType: "test"}
 	pushEvent(t, client, "test:queue", event)
@@ -320,8 +312,7 @@ func TestRedisQueueConsumer_PanicRecovery(t *testing.T) {
 	require.NoError(t, err)
 
 	// Wait specifically for the panic log — not just any log content, since
-	// Start() itself writes to the buffer. The goroutine panics during drainOne
-	// when panicAuditLogger.Log() is called, then defer recovery writes the panic log.
+	// Start() itself writes to the buffer.
 	require.Eventually(t, func() bool {
 		return strings.Contains(logBuf.String(), "goroutine panicked")
 	}, 2*time.Second, 10*time.Millisecond)
@@ -332,71 +323,14 @@ func TestRedisQueueConsumer_PanicRecovery(t *testing.T) {
 	assert.Contains(t, logBuf.String(), "stack")
 }
 
-type panicAuditLogger struct{}
+type panicStore struct{}
 
-func (p *panicAuditLogger) Log(_ context.Context, _ *AuditEvent) error {
-	panic("intentional panic in router")
-}
-
-func (p *panicAuditLogger) LogCritical(_ context.Context, _ *AuditEvent) error {
-	panic("intentional panic in router")
-}
-
-func TestRedisQueueConsumer_RedisErrorBackoff(t *testing.T) {
-	router := &mockAuditLogger{}
-	logBuf := &syncBuffer{}
-
-	// Create a mock that returns errors on BRPop
-	errorClient := &brpopErrorClient{
-		MockRedisClient: pkgredis.NewMockRedisClient(),
-		brpopErr:        errors.New("connection refused"),
-		callCount:       &atomic.Int32{},
-	}
-
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), errorClient, router, bufTestLogger(logBuf))
-
-	ctx := context.Background()
-	err := consumer.Start(ctx)
-	require.NoError(t, err)
-
-	// Let it run — with backoff, it should NOT spin rapidly
-	time.Sleep(300 * time.Millisecond)
-
-	consumer.Shutdown(ctx) //nolint:errcheck
-
-	// With exponential backoff (1s, 2s, 4s...), in 300ms we should have very few calls
-	calls := errorClient.callCount.Load()
-	assert.Less(t, calls, int32(10), "expected backoff to limit call rate, got %d calls", calls)
-
-	assert.Contains(t, logBuf.String(), "brpop error")
-	assert.Contains(t, logBuf.String(), "backing off")
-}
-
-func TestRedisQueueConsumer_BackoffResets_OnSuccess(t *testing.T) {
-	router := &mockAuditLogger{}
-	client := pkgredis.NewMockRedisClient()
-
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(nil))
-
-	// Push an event — success should reset the backoff counter
-	event := &AuditEvent{Action: "test.success", ResourceType: "test"}
-	pushEvent(t, client, "test:queue", event)
-
-	ctx := context.Background()
-	err := consumer.Start(ctx)
-	require.NoError(t, err)
-
-	require.Eventually(t, func() bool {
-		return len(router.getEvents()) >= 1
-	}, 2*time.Second, 10*time.Millisecond)
-
-	consumer.Shutdown(ctx) //nolint:errcheck
-
-	assert.Len(t, router.getEvents(), 1)
+func (panicStore) Store(context.Context, []*AuditEvent) ([]int, error) {
+	panic("intentional panic in store")
 }
 
 func TestRedisQueueConsumer_ConfigValidation(t *testing.T) {
-	cfg := RedisQueueConsumerConfig{BRPOPTimeout: -1}
+	cfg := RedisQueueConsumerConfig{PollInterval: -1}
 	err := cfg.Validate()
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "must not be negative")
@@ -405,16 +339,16 @@ func TestRedisQueueConsumer_ConfigValidation(t *testing.T) {
 func TestRedisQueueConsumer_ConfigDefaults(t *testing.T) {
 	cfg := DefaultRedisQueueConsumerConfig()
 	assert.Equal(t, "audit:fallback:queue", cfg.QueueKey)
-	assert.Equal(t, 2*time.Second, cfg.BRPOPTimeout)
+	assert.Equal(t, 2*time.Second, cfg.PollInterval)
 
 	// Validate should pass on default config
 	require.NoError(t, cfg.Validate())
 }
 
 func TestRedisQueueConsumer_MultipleEvents_FIFO(t *testing.T) {
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(nil))
+	client := newListRedis()
+	store := &fakeStore{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil))
 
 	// Push events in order: A, B, C
 	for _, action := range []string{"A", "B", "C"} {
@@ -429,44 +363,23 @@ func TestRedisQueueConsumer_MultipleEvents_FIFO(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool {
-		return len(router.getEvents()) >= 3
+		return len(store.getEvents()) >= 3
 	}, 2*time.Second, 10*time.Millisecond)
 
 	consumer.Shutdown(ctx) //nolint:errcheck
 
-	events := router.getEvents()
+	events := store.getEvents()
 	require.Len(t, events, 3)
-	// LPUSH+BRPOP = FIFO: A first, then B, then C
+	// oldest first: A first, then B, then C
 	assert.Equal(t, "A", events[0].Action)
 	assert.Equal(t, "B", events[1].Action)
 	assert.Equal(t, "C", events[2].Action)
 }
 
-// brpopErrorClient wraps MockRedisClient but overrides BRPop to return errors.
-type brpopErrorClient struct {
-	*pkgredis.MockRedisClient
-	brpopErr  error
-	callCount *atomic.Int32
-}
-
-func (c *brpopErrorClient) BRPop(ctx context.Context, timeout time.Duration, keys ...string) ([]string, error) {
-	c.callCount.Add(1)
-	if c.brpopErr != nil {
-		return nil, c.brpopErr
-	}
-	return c.MockRedisClient.BRPop(ctx, timeout, keys...)
-}
-
-// Ensure brpopErrorClient satisfies RedisClient
-var _ pkgredis.RedisClient = (*brpopErrorClient)(nil)
-
-// Ensure mockAuditLogger satisfies AuditLogger
-var _ AuditLogger = (*mockAuditLogger)(nil)
-
 func TestRedisQueueConsumer_ShutdownWithoutStart(t *testing.T) {
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(nil))
+	client := newListRedis()
+	store := &fakeStore{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil))
 
 	// Shutdown without Start should be a no-op (idempotent)
 	err := consumer.Shutdown(context.Background())
@@ -476,116 +389,21 @@ func TestRedisQueueConsumer_ShutdownWithoutStart(t *testing.T) {
 func TestRedisQueueConsumer_InvalidConfig_Panics(t *testing.T) {
 	assert.Panics(t, func() {
 		NewRedisQueueConsumer(
-			RedisQueueConsumerConfig{BRPOPTimeout: -1},
-			pkgredis.NewMockRedisClient(),
-			&mockAuditLogger{},
+			RedisQueueConsumerConfig{PollInterval: -1},
+			newListRedis(),
+			&fakeStore{},
 			bufTestLogger(nil),
 		)
 	})
 }
 
-func TestRedisQueueConsumer_DrainOne_ShortResult(t *testing.T) {
-	// Test the len(result) < 2 guard
-	client := &shortResultClient{
-		MockRedisClient: pkgredis.NewMockRedisClient(),
-	}
-	router := &mockAuditLogger{}
-	logBuf := &syncBuffer{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(logBuf))
-
-	ctx := context.Background()
-	err := consumer.drainOne(ctx)
-	require.NoError(t, err)
-
-	assert.Contains(t, logBuf.String(), "unexpected brpop result length")
-}
-
-type shortResultClient struct {
-	*pkgredis.MockRedisClient
-}
-
-func (c *shortResultClient) BRPop(ctx context.Context, timeout time.Duration, keys ...string) ([]string, error) {
-	return []string{"only-key"}, nil
-}
-
-var _ pkgredis.RedisClient = (*shortResultClient)(nil)
-
-func TestRedisQueueConsumer_DrainOne_ContextCancelled(t *testing.T) {
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(nil))
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // Pre-cancel
-
-	err := consumer.drainOne(ctx)
-	assert.Error(t, err)
-	assert.ErrorIs(t, err, context.Canceled)
-}
-
-func TestRedisQueueConsumer_DrainOne_OversizedEvent(t *testing.T) {
-	// Events over the limit (1 MiB plus 1 KiB for the service stamp) are rejected before
-	// json.Unmarshal (OOM prevention). The size is written out, so raising the limit fails here.
-	oversizedPayload := strings.Repeat("x", 1<<20+1<<10+1)
-	client := &oversizedResultClient{
-		MockRedisClient: pkgredis.NewMockRedisClient(),
-		payload:         oversizedPayload,
-	}
-	router := &mockAuditLogger{}
-	logBuf := &syncBuffer{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(logBuf))
-
-	err := consumer.drainOne(context.Background())
-	require.NoError(t, err)
-
-	assert.Contains(t, logBuf.String(), "event exceeds size limit")
-	assert.Empty(t, router.getEvents(), "oversized event should be skipped")
-}
-
-type oversizedResultClient struct {
-	*pkgredis.MockRedisClient
-	payload string
-}
-
-func (c *oversizedResultClient) BRPop(_ context.Context, _ time.Duration, keys ...string) ([]string, error) {
-	return []string{keys[0], c.payload}, nil
-}
-
-var _ pkgredis.RedisClient = (*oversizedResultClient)(nil)
-
-func TestRedisQueueConsumer_DrainOne_EmptyBRPopResult(t *testing.T) {
-	// BRPop returns empty slice — should log warning, not panic
-	client := &emptyResultClient{
-		MockRedisClient: pkgredis.NewMockRedisClient(),
-	}
-	router := &mockAuditLogger{}
-	logBuf := &syncBuffer{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(logBuf))
-
-	err := consumer.drainOne(context.Background())
-	require.NoError(t, err)
-
-	assert.Contains(t, logBuf.String(), "unexpected brpop result length")
-	assert.Empty(t, router.getEvents())
-}
-
-type emptyResultClient struct {
-	*pkgredis.MockRedisClient
-}
-
-func (c *emptyResultClient) BRPop(_ context.Context, _ time.Duration, _ ...string) ([]string, error) {
-	return []string{}, nil
-}
-
-var _ pkgredis.RedisClient = (*emptyResultClient)(nil)
-
 func TestRedisQueueConsumer_DrainOne_ValidJSONWrongStructure(t *testing.T) {
 	// Valid JSON but wrong structure (array instead of object) — json.Unmarshal
 	// into a struct returns an error, so this is treated as malformed and skipped.
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{}
+	client := newListRedis()
+	store := &fakeStore{}
 	logBuf := &syncBuffer{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(logBuf))
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(logBuf))
 
 	// Push valid JSON that can't unmarshal into FinalAuditEvent
 	_, err := client.LPush(context.Background(), "test:queue", `["not","an","object"]`)
@@ -600,17 +418,17 @@ func TestRedisQueueConsumer_DrainOne_ValidJSONWrongStructure(t *testing.T) {
 
 	consumer.Shutdown(ctx) //nolint:errcheck
 
-	// Array-into-struct unmarshal error → logged and skipped, no event routed
-	assert.Empty(t, router.getEvents(), "wrong-structure JSON should be skipped")
-	assert.Contains(t, logBuf.String(), "malformed event")
+	// Array-into-struct unmarshal error → logged and skipped, no event stored
+	assert.Empty(t, store.getEvents(), "wrong-structure JSON should be skipped")
+	assert.Contains(t, logBuf.String(), "entry removed")
 }
 
 func TestRedisQueueConsumer_GoroutineActuallyRuns(t *testing.T) {
 	// Verify that after Start(), the goroutine is executing by observing
 	// it drain an event within a bounded time.
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(nil))
+	client := newListRedis()
+	store := &fakeStore{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil))
 
 	event := &AuditEvent{Action: "goroutine.proof", ResourceType: "test"}
 	pushEvent(t, client, "test:queue", event)
@@ -620,22 +438,22 @@ func TestRedisQueueConsumer_GoroutineActuallyRuns(t *testing.T) {
 
 	// If goroutine wasn't running, this would timeout
 	require.Eventually(t, func() bool {
-		return len(router.getEvents()) >= 1
+		return len(store.getEvents()) >= 1
 	}, 2*time.Second, 10*time.Millisecond, "goroutine must be running to drain event")
 
 	consumer.Shutdown(ctx) //nolint:errcheck
 
-	events := router.getEvents()
+	events := store.getEvents()
 	require.Len(t, events, 1)
 	assert.Equal(t, "goroutine.proof", events[0].Action)
 }
 
 func TestRedisQueueConsumer_ContextDeadlineExceeded(t *testing.T) {
 	// Verify context.DeadlineExceeded is handled without spurious WARN log
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{}
+	client := newListRedis()
+	store := &fakeStore{}
 	logBuf := &syncBuffer{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(logBuf))
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(logBuf))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
@@ -648,16 +466,16 @@ func TestRedisQueueConsumer_ContextDeadlineExceeded(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond)
 
 	// Should NOT contain backoff warning — deadline is handled cleanly
-	assert.NotContains(t, logBuf.String(), "brpop error, backing off")
+	assert.NotContains(t, logBuf.String(), "backing off")
 }
 
 func TestRedisQueueConsumer_StartShutdownStart_Cycle(t *testing.T) {
 	// Verify consumer cannot be restarted after Shutdown — running flag
 	// is cleared by Shutdown, but channels are closed. A new Start must
 	// create fresh channels.
-	client := pkgredis.NewMockRedisClient()
-	router := &mockAuditLogger{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(nil))
+	client := newListRedis()
+	store := &fakeStore{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil))
 
 	ctx := context.Background()
 
@@ -672,122 +490,18 @@ func TestRedisQueueConsumer_StartShutdownStart_Cycle(t *testing.T) {
 	pushEvent(t, client, "test:queue", &AuditEvent{Action: "cycle2", ResourceType: "test"})
 
 	require.Eventually(t, func() bool {
-		return len(router.getEvents()) >= 1
+		return len(store.getEvents()) >= 1
 	}, 2*time.Second, 10*time.Millisecond)
 
 	require.NoError(t, consumer.Shutdown(ctx))
 
-	events := router.getEvents()
+	events := store.getEvents()
 	require.Len(t, events, 1)
 	assert.Equal(t, "cycle2", events[0].Action)
 }
 
-// --- Dead-letter for events without a valid service (AIN-347 AC-9) ---
-
-// expireRecorder wraps MockRedisClient to record Expire calls and fail LPUSH to one key.
-type expireRecorder struct {
-	*pkgredis.MockRedisClient
-	mu          sync.Mutex
-	expires     map[string]time.Duration
-	failPushKey string
-	expireErr   error
-	deadlines   map[string]time.Duration // per command: time left on the context when it ran
-	pushDelay   time.Duration            // how long each LPUSH takes
-	// expireFinds counts down EXPIRE calls that find the key already expired: the list
-	// is deleted (its old TTL ran out right after the push) and EXPIRE returns false.
-	expireFinds int
-	pushes      map[string]int // successful LPUSH calls per key
-	expireSets  map[string]int // EXPIRE calls per key that set a TTL
-}
-
-func newExpireRecorder() *expireRecorder {
-	return &expireRecorder{MockRedisClient: pkgredis.NewMockRedisClient(), expires: map[string]time.Duration{}, deadlines: map[string]time.Duration{}, pushes: map[string]int{}, expireSets: map[string]int{}}
-}
-
-func (r *expireRecorder) Expire(ctx context.Context, key string, ttl time.Duration) (bool, error) {
-	r.mu.Lock()
-	r.recordDeadline("EXPIRE", ctx)
-	expireErr := r.expireErr
-	expired := r.expireFinds > 0
-	if expired {
-		r.expireFinds--
-	}
-	r.mu.Unlock()
-	if expireErr != nil {
-		return false, expireErr
-	}
-	if expired {
-		_, _ = r.MockRedisClient.Del(ctx, key)
-		return false, nil
-	}
-	ok, err := r.MockRedisClient.Expire(ctx, key, ttl)
-	if ok {
-		r.mu.Lock()
-		r.expires[key] = ttl // only a TTL that was actually set
-		r.expireSets[key]++
-		r.mu.Unlock()
-	}
-	return ok, err
-}
-
-func (r *expireRecorder) LPush(ctx context.Context, key string, values ...interface{}) (int64, error) {
-	r.mu.Lock()
-	fail := key == r.failPushKey
-	r.recordDeadline("LPUSH "+key, ctx)
-	delay := r.pushDelay
-	r.mu.Unlock()
-	time.Sleep(delay)
-	if fail {
-		return 0, errRedis
-	}
-	if err := ctx.Err(); err != nil { // a real client fails a command on a canceled context
-		return 0, err
-	}
-	n, err := r.MockRedisClient.LPush(ctx, key, values...)
-	if err == nil {
-		r.mu.Lock()
-		r.pushes[key]++
-		r.mu.Unlock()
-	}
-	return n, err
-}
-
-func (r *expireRecorder) expireSetCount(key string) int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.expireSets[key]
-}
-
-func (r *expireRecorder) pushCount(key string) int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.pushes[key]
-}
-
-// recordDeadline notes the time left on ctx (-1 = no deadline). Caller holds r.mu.
-func (r *expireRecorder) recordDeadline(cmd string, ctx context.Context) {
-	left := time.Duration(-1)
-	if d, ok := ctx.Deadline(); ok {
-		left = time.Until(d)
-	}
-	r.deadlines[cmd] = left
-}
-
-func (r *expireRecorder) deadlineFor(cmd string) time.Duration {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.deadlines[cmd]
-}
-
-func (r *expireRecorder) expireFor(key string) (time.Duration, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	ttl, ok := r.expires[key]
-	return ttl, ok
-}
-
 // pushRaw queues a FinalAuditEvent with exactly the given metadata (nil = no metadata key).
-func pushRaw(t *testing.T, client *pkgredis.MockRedisClient, key string, metadata map[string]interface{}) (uuid.UUID, string) {
+func pushRaw(t *testing.T, client pkgredis.RedisClient, key string, metadata map[string]interface{}) (uuid.UUID, string) {
 	t.Helper()
 	event := FinalAuditEvent{AuditEvent: AuditEvent{ID: uuid.New(), Action: "test.action", ContextData: metadata}}
 	data, err := json.Marshal(event)
@@ -798,10 +512,10 @@ func pushRaw(t *testing.T, client *pkgredis.MockRedisClient, key string, metadat
 }
 
 func TestRedisQueueConsumer_InvalidService_MovedToDeadLetter(t *testing.T) {
-	client := newExpireRecorder()
-	router := &mockAuditLogger{}
+	client := newListRedis()
+	store := &fakeStore{}
 	logBuf := &syncBuffer{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(logBuf))
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(logBuf))
 
 	const missing, notString = "metadata.service is missing", "metadata.service is not a string"
 	rule := func(err error) string { return "metadata.service: " + err.Error() }
@@ -822,7 +536,7 @@ func TestRedisQueueConsumer_InvalidService_MovedToDeadLetter(t *testing.T) {
 	var badIDs []uuid.UUID
 	var badPayloads []string
 	for _, tc := range bad {
-		id, raw := pushRaw(t, client.MockRedisClient, "test:queue", tc.metadata)
+		id, raw := pushRaw(t, client, "test:queue", tc.metadata)
 		badIDs = append(badIDs, id)
 		badPayloads = append(badPayloads, raw)
 	}
@@ -831,18 +545,18 @@ func TestRedisQueueConsumer_InvalidService_MovedToDeadLetter(t *testing.T) {
 		strings.Repeat("a", 100), // the limit
 		"my.service_1",
 	} {
-		id, _ := pushRaw(t, client.MockRedisClient, "test:queue", map[string]interface{}{"service": service})
+		id, _ := pushRaw(t, client, "test:queue", map[string]interface{}{"service": service})
 		good[id] = service
 	}
 
 	ctx := context.Background()
 	require.NoError(t, consumer.Start(ctx))
 	require.Eventually(t, func() bool {
-		return len(router.getEvents()) == len(good) && len(client.GetListData(DefaultFallbackDeadLetterKey)) == len(bad)
+		return len(store.getEvents()) == len(good) && len(client.GetListData(DefaultFallbackDeadLetterKey)) == len(bad)
 	}, 2*time.Second, 10*time.Millisecond)
 	require.NoError(t, consumer.Shutdown(ctx))
 
-	routed := router.getEvents()
+	routed := store.getEvents()
 	require.Len(t, routed, len(good), "the valid events are still delivered")
 	for _, ev := range routed {
 		assert.Equal(t, good[ev.ID], ev.ContextData["service"], "delivered unchanged")
@@ -853,26 +567,24 @@ func TestRedisQueueConsumer_InvalidService_MovedToDeadLetter(t *testing.T) {
 	logs := logBuf.String()
 	for i, id := range badIDs {
 		// slog's text handler quotes a value with spaces as strconv.Quote does.
-		want := `level=ERROR msg="redis queue consumer: invalid service, event moved to dead-letter list" event_id=` +
+		want := `level=ERROR msg="redis queue consumer: event moved to dead-letter list" event_id=` +
 			id.String() + " reason=" + strconv.Quote(bad[i].reason)
 		assert.Contains(t, logs, want, "event %d logs its id and why", i)
 	}
 
-	ttl, ok := client.expireFor(DefaultFallbackDeadLetterKey)
+	ttl, ok := client.ttlOf(DefaultFallbackDeadLetterKey)
 	require.True(t, ok, "the dead-letter list gets a TTL")
 	assert.Equal(t, 7*24*time.Hour, ttl)
-	assert.Equal(t, len(bad), client.pushCount(DefaultFallbackDeadLetterKey), "one push per invalid event")
-	assert.Equal(t, len(bad), client.expireSetCount(DefaultFallbackDeadLetterKey), "each push resets the TTL")
 }
 
 func TestRedisQueueConsumer_DeadLetterTTLDisabled_NoExpire(t *testing.T) {
-	client := newExpireRecorder()
-	router := &mockAuditLogger{}
+	client := newListRedis()
+	store := &fakeStore{}
 	cfg := defaultTestConfig()
 	cfg.DeadLetterTTL = -1
-	consumer := NewRedisQueueConsumer(cfg, client, router, bufTestLogger(nil))
+	consumer := NewRedisQueueConsumer(cfg, client, store, bufTestLogger(nil))
 
-	pushRaw(t, client.MockRedisClient, "test:queue", nil)
+	pushRaw(t, client, "test:queue", nil)
 	ctx := context.Background()
 	require.NoError(t, consumer.Start(ctx))
 	require.Eventually(t, func() bool {
@@ -880,31 +592,8 @@ func TestRedisQueueConsumer_DeadLetterTTLDisabled_NoExpire(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond)
 	require.NoError(t, consumer.Shutdown(ctx))
 
-	_, ok := client.expireFor(DefaultFallbackDeadLetterKey)
+	_, ok := client.ttlOf(DefaultFallbackDeadLetterKey)
 	assert.False(t, ok)
-}
-
-func TestRedisQueueConsumer_DeadLetterPushFails_LogsAndContinues(t *testing.T) {
-	client := newExpireRecorder()
-	client.failPushKey = DefaultFallbackDeadLetterKey
-	router := &mockAuditLogger{}
-	logBuf := &syncBuffer{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(logBuf))
-
-	badID, _ := pushRaw(t, client.MockRedisClient, "test:queue", map[string]interface{}{"service": ""})
-	goodID, _ := pushRaw(t, client.MockRedisClient, "test:queue", map[string]interface{}{"service": "auth-service"})
-
-	ctx := context.Background()
-	require.NoError(t, consumer.Start(ctx))
-	require.Eventually(t, func() bool { return len(router.getEvents()) == 1 }, 2*time.Second, 10*time.Millisecond)
-	require.NoError(t, consumer.Shutdown(ctx))
-
-	assert.Equal(t, goodID, router.getEvents()[0].ID)
-	assert.Empty(t, client.GetListData(DefaultFallbackDeadLetterKey))
-	logs := logBuf.String()
-	assert.Regexp(t, `level=ERROR msg="redis queue consumer: invalid service, dead-letter push failed, event dropped" event_id=`+badID.String(), logs)
-	assert.Contains(t, logs, "event_id="+badID.String())
-	assert.Contains(t, logs, errRedis.Error())
 }
 
 func TestRedisQueueConsumer_DeadLetterConfigDefaults(t *testing.T) {
@@ -913,7 +602,7 @@ func TestRedisQueueConsumer_DeadLetterConfigDefaults(t *testing.T) {
 	assert.Equal(t, 7*24*time.Hour, cfg.DeadLetterTTL)
 
 	// A config without them (struct literal) gets the same defaults.
-	c := NewRedisQueueConsumer(RedisQueueConsumerConfig{QueueKey: "q"}, pkgredis.NewMockRedisClient(), &mockAuditLogger{}, bufTestLogger(nil))
+	c := NewRedisQueueConsumer(RedisQueueConsumerConfig{QueueKey: "q"}, newListRedis(), &fakeStore{}, bufTestLogger(nil))
 	assert.Equal(t, "audit:fallback:deadletter", c.deadLetterKey)
 	assert.Equal(t, 7*24*time.Hour, c.deadLetterTTL)
 }
@@ -923,63 +612,12 @@ func TestRedisQueueConsumer_DeadLetterKeySameAsQueue_Invalid(t *testing.T) {
 	assert.EqualError(t, cfg.Validate(), "redis queue consumer: dead-letter key must differ from the queue key")
 }
 
-func TestRedisQueueConsumer_DeadLetterExpireFails_WarnsAndContinues(t *testing.T) {
-	client := newExpireRecorder()
-	client.expireErr = errors.New("READONLY")
-	router := &mockAuditLogger{}
-	logBuf := &syncBuffer{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(logBuf))
-
-	badID, badRaw := pushRaw(t, client.MockRedisClient, "test:queue", nil)
-	goodID, _ := pushRaw(t, client.MockRedisClient, "test:queue", map[string]interface{}{"service": "auth-service"})
-
-	ctx := context.Background()
-	require.NoError(t, consumer.Start(ctx))
-	require.Eventually(t, func() bool { return len(router.getEvents()) == 1 }, 2*time.Second, 10*time.Millisecond)
-	require.NoError(t, consumer.Shutdown(ctx))
-
-	assert.Equal(t, goodID, router.getEvents()[0].ID)
-	assert.Equal(t, []string{badRaw}, client.GetListData(DefaultFallbackDeadLetterKey), "the event stays dead-lettered")
-	logs := logBuf.String()
-	assert.Regexp(t, `level=WARN msg="redis queue consumer: failed to set dead-letter TTL" error=READONLY`, logs)
-	assert.Regexp(t, `level=ERROR msg="redis queue consumer: invalid service, event moved to dead-letter list" event_id=`+badID.String(), logs,
-		"a failed TTL command doesn't undo the move")
-	assert.NotContains(t, logs, "event dropped")
-	assert.Equal(t, 1, client.pushCount(DefaultFallbackDeadLetterKey), "an EXPIRE error is not retried as a lost list")
-}
-
 func TestRedisQueueConsumer_QueueKeyIsDefaultDeadLetterKey_Invalid(t *testing.T) {
 	cfg := RedisQueueConsumerConfig{QueueKey: DefaultFallbackDeadLetterKey}
 	assert.EqualError(t, cfg.Validate(), "redis queue consumer: dead-letter key must differ from the queue key")
 	assert.Panics(t, func() {
-		NewRedisQueueConsumer(cfg, pkgredis.NewMockRedisClient(), &mockAuditLogger{}, bufTestLogger(nil))
+		NewRedisQueueConsumer(cfg, newListRedis(), &fakeStore{}, bufTestLogger(nil))
 	})
-}
-
-func TestRedisQueueConsumer_DeadLetterSurvivesCanceledContext(t *testing.T) {
-	client := newExpireRecorder()
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, &mockAuditLogger{}, bufTestLogger(nil))
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	consumer.deadLetter(ctx, "raw", uuid.New().String(), "metadata.service is missing")
-
-	assert.Equal(t, []string{"raw"}, client.GetListData(DefaultFallbackDeadLetterKey),
-		"an event already popped is still dead-lettered when the run context is canceled")
-}
-
-func TestRedisQueueConsumer_DeadLetterCommandsHaveOwnDeadline(t *testing.T) {
-	client := newExpireRecorder()
-	client.pushDelay = 1500 * time.Millisecond // a slow push must not eat EXPIRE's budget
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, &mockAuditLogger{}, bufTestLogger(nil))
-
-	consumer.deadLetter(context.Background(), "raw", uuid.New().String(), "metadata.service is missing")
-
-	for _, cmd := range []string{"LPUSH " + DefaultFallbackDeadLetterKey, "EXPIRE"} {
-		left := client.deadlineFor(cmd)
-		assert.Greater(t, left, deadLetterWriteTimeout-time.Second, "%s gets a fresh deadline", cmd)
-		assert.LessOrEqual(t, left, deadLetterWriteTimeout, "%s is bounded", cmd)
-	}
 }
 
 func TestRedisQueueConsumer_DrainOne_EventAtSizeLimit_Routed(t *testing.T) {
@@ -991,14 +629,14 @@ func TestRedisQueueConsumer_DrainOne_EventAtSizeLimit_Routed(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, data, 1<<20+1<<10)
 
-	client := pkgredis.NewMockRedisClient()
+	client := newListRedis()
 	_, err = client.LPush(context.Background(), "test:queue", string(data))
 	require.NoError(t, err)
-	router := &mockAuditLogger{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, router, bufTestLogger(nil))
+	store := &fakeStore{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil))
 
-	require.NoError(t, consumer.drainOne(context.Background()))
-	require.Len(t, router.getEvents(), 1, "an event of exactly the limit is read")
+	drainBatch(t, consumer)
+	require.Len(t, store.getEvents(), 1, "an event of exactly the limit is read")
 }
 
 func TestNewRedisQueueConsumer_WarnsOnlyWhenDeadLetterTTLDisabled(t *testing.T) {
@@ -1007,63 +645,188 @@ func TestNewRedisQueueConsumer_WarnsOnlyWhenDeadLetterTTLDisabled(t *testing.T) 
 	disabled := &syncBuffer{}
 	cfg := defaultTestConfig()
 	cfg.DeadLetterTTL = -1
-	NewRedisQueueConsumer(cfg, pkgredis.NewMockRedisClient(), &mockAuditLogger{}, bufTestLogger(disabled))
+	NewRedisQueueConsumer(cfg, newListRedis(), &fakeStore{}, bufTestLogger(disabled))
 	assert.Contains(t, disabled.String(), warning, "a negative TTL warns that PII may persist")
 
 	enabled := &syncBuffer{}
-	NewRedisQueueConsumer(defaultTestConfig(), pkgredis.NewMockRedisClient(), &mockAuditLogger{}, bufTestLogger(enabled))
+	NewRedisQueueConsumer(defaultTestConfig(), newListRedis(), &fakeStore{}, bufTestLogger(enabled))
 	assert.NotContains(t, enabled.String(), warning, "the default 7-day TTL doesn't warn")
 }
 
-func TestRedisQueueConsumer_DeadLetterListExpiresAfterPush_PushedAgain(t *testing.T) {
-	client := newExpireRecorder()
-	client.expireFinds = 1 // the list's old TTL runs out between LPUSH and EXPIRE
-	logBuf := &syncBuffer{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, &mockAuditLogger{}, bufTestLogger(logBuf))
-	id := uuid.New().String()
-
-	consumer.deadLetter(context.Background(), "raw", id, "metadata.service is missing")
-
-	assert.Equal(t, []string{"raw"}, client.GetListData(DefaultFallbackDeadLetterKey),
-		"an event lost with the expired list is pushed again")
-	assert.Equal(t, 2, client.pushCount(DefaultFallbackDeadLetterKey), "pushed once more, not more")
-	ttl, ok := client.expireFor(DefaultFallbackDeadLetterKey)
-	require.True(t, ok, "the second EXPIRE set the new list's TTL")
-	assert.Equal(t, 7*24*time.Hour, ttl, "the new list gets its TTL")
-	assert.Equal(t, 1, strings.Count(logBuf.String(), "event moved to dead-letter list"), "logged once, after the TTL is set")
-}
-
-func TestRedisQueueConsumer_DeadLetterListKeepsExpiring_LoggedAsDropped(t *testing.T) {
-	client := newExpireRecorder()
-	client.expireFinds = 100 // never stays
-	logBuf := &syncBuffer{}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, &mockAuditLogger{}, bufTestLogger(logBuf))
-	id := uuid.New().String()
-
-	consumer.deadLetter(context.Background(), "raw", id, "metadata.service is missing")
-
-	assert.Equal(t, 2, client.pushCount(DefaultFallbackDeadLetterKey), "two attempts, then it stops")
-	assert.Equal(t, 98, client.expireFinds, "one EXPIRE per attempt")
-	_, ok := client.expireFor(DefaultFallbackDeadLetterKey)
-	assert.False(t, ok, "no TTL was ever set")
-	logs := logBuf.String()
-	assert.NotContains(t, logs, "event moved to dead-letter list", "never claims a move that didn't hold")
-	assert.Regexp(t, `level=ERROR msg="redis queue consumer: invalid service, dead-letter list expired before its TTL was set, event dropped" event_id=`+id+`.* attempts=2`, logs)
-}
-
 func TestRedisQueueConsumer_CustomDeadLetterKeyAndTTL_Used(t *testing.T) {
-	client := newExpireRecorder()
+	client := newListRedis()
 	cfg := defaultTestConfig()
 	cfg.DeadLetterKey = "custom:deadletter"
 	cfg.DeadLetterTTL = time.Hour
-	consumer := NewRedisQueueConsumer(cfg, client, &mockAuditLogger{}, bufTestLogger(nil))
-	_, raw := pushRaw(t, client.MockRedisClient, "test:queue", nil)
+	consumer := NewRedisQueueConsumer(cfg, client, &fakeStore{}, bufTestLogger(nil))
+	_, raw := pushRaw(t, client, "test:queue", nil)
 
-	require.NoError(t, consumer.drainOne(context.Background()))
+	drainBatch(t, consumer)
 
 	assert.Equal(t, []string{raw}, client.GetListData("custom:deadletter"))
 	assert.Empty(t, client.GetListData(DefaultFallbackDeadLetterKey), "the default key is not used")
-	ttl, ok := client.expireFor("custom:deadletter")
+	ttl, ok := client.ttlOf("custom:deadletter")
 	require.True(t, ok)
 	assert.Equal(t, time.Hour, ttl)
+}
+
+// --- An event leaves the queue only after it is stored (AIN-352) ---
+
+// AC-1: while the store fails, the events stay in the queue and an error is logged; once it works
+// they are stored and leave the queue, without a restart.
+func TestRedisQueueConsumer_StoreFails_EventsStayUntilStored(t *testing.T) {
+	for name, storeErr := range map[string]error{
+		"database down":            errors.New("connection refused"),
+		"database doesn't answer":  context.DeadlineExceeded, // the store's own time limit
+		"store canceled its write": context.Canceled,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, store, logs := newListRedis(), &fakeStore{err: storeErr}, &syncBuffer{}
+				for _, action := range []string{"A", "B", "C"} {
+					pushEvent(t, client, "test:queue", &AuditEvent{Action: action})
+				}
+				consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(logs))
+				require.NoError(t, consumer.Start(t.Context()))
+				defer func() { require.NoError(t, consumer.Shutdown(context.Background())) }()
+
+				time.Sleep(time.Minute)
+				assert.Len(t, client.GetListData("test:queue"), 3, "nothing leaves the queue")
+				assert.Regexp(t, `level=ERROR msg="redis queue consumer: batch failed, its events stay in the queue, backing off" error=".*`+storeErr.Error(), logs.String())
+				assert.LessOrEqual(t, store.callCount(), 6, "1, 2, 4, 8, 16, then every 30 seconds")
+
+				store.setErr(nil)
+				time.Sleep(31 * time.Second)
+				assert.Equal(t, []string{"A", "B", "C"}, store.actions(), "stored once, oldest first")
+				assert.Empty(t, client.GetListData("test:queue"))
+			})
+		})
+	}
+}
+
+// AC-2: the events are still in the queue while they are stored, so a crash there loses none, and a
+// new consumer stores and removes them.
+func TestRedisQueueConsumer_StoppedBetweenStoringAndRemoving_NothingLost(t *testing.T) {
+	client, store := newListRedis(), &fakeStore{}
+	pushEvent(t, client, "test:queue", &AuditEvent{Action: "A"})
+	pushEvent(t, client, "test:queue", &AuditEvent{Action: "B"})
+	ctx, crash := context.WithCancel(context.Background())
+	store.onCall = crash
+
+	_, _ = NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil)).drainBatch(ctx)
+	require.Equal(t, []string{"A", "B"}, store.actions())
+	require.Len(t, client.GetListData("test:queue"), 2, "stored, not yet removed")
+
+	store.onCall = nil
+	drainBatch(t, NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil)))
+	assert.Equal(t, []string{"A", "B"}, store.actions(), "stored once")
+	assert.Empty(t, client.GetListData("test:queue"))
+}
+
+// AC-4: entries another instance removed, or a producer added, in the meantime don't make the
+// consumer remove the wrong ones.
+func TestRedisQueueConsumer_QueueChangesWhileStoring_OnlyStoredEventsRemoved(t *testing.T) {
+	client, store := newListRedis(), &fakeStore{}
+	pushEvent(t, client, "test:queue", &AuditEvent{Action: "A"})
+	pushEvent(t, client, "test:queue", &AuditEvent{Action: "B"})
+	oldest := client.GetListData("test:queue")[1]
+	store.onCall = func() {
+		client.mu.Lock()
+		client.removeOldest("test:queue", oldest)
+		client.push("test:queue", "added meanwhile")
+		client.mu.Unlock()
+	}
+
+	drainBatch(t, NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil)))
+
+	assert.Equal(t, []string{"added meanwhile"}, client.GetListData("test:queue"))
+}
+
+// A batch is at most 100 events, and fewer when they are large, but never none.
+func TestRedisQueueConsumer_BatchLimits(t *testing.T) {
+	batchSizes := func(count, blob int) []int {
+		client, store := newListRedis(), &fakeStore{}
+		for range count {
+			pushEvent(t, client, "test:queue", &AuditEvent{Action: "a", ContextData: map[string]interface{}{"blob": strings.Repeat("x", blob)}})
+		}
+		consumer := NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil))
+		var sizes []int
+		for stored := 0; stored < count; stored = len(store.getEvents()) {
+			drainBatch(t, consumer)
+			sizes = append(sizes, len(store.getEvents())-stored)
+		}
+		return sizes
+	}
+	assert.Equal(t, []int{100, 100, 50}, batchSizes(250, 0))
+	assert.Equal(t, []int{4, 1}, batchSizes(5, 900<<10), "4 MiB hold four events of 900 KiB")
+}
+
+// AC-3: an event the store refuses is moved to the dead-letter list like one without a valid
+// service, and the others are stored.
+func TestRedisQueueConsumer_RefusedEvent_MovedToDeadLetter(t *testing.T) {
+	client, store, logs := newListRedis(), &fakeStore{refuse: map[string]bool{"bad": true}}, &syncBuffer{}
+	pushEvent(t, client, "test:queue", &AuditEvent{Action: "A"})
+	pushEvent(t, client, "test:queue", &AuditEvent{Action: "bad"})
+	noServiceID, noService := pushRaw(t, client, "test:queue", nil)
+	pushEvent(t, client, "test:queue", &AuditEvent{Action: "B"})
+	bad := client.GetListData("test:queue")[2]
+	var badEvent AuditEvent
+	require.NoError(t, json.Unmarshal([]byte(bad), &badEvent))
+
+	drainBatch(t, NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(logs)))
+
+	assert.Equal(t, []string{"A", "B"}, store.actions())
+	assert.Empty(t, client.GetListData("test:queue"))
+	assert.ElementsMatch(t, []string{bad, noService}, client.GetListData(DefaultFallbackDeadLetterKey), "moved whole")
+	for id, reason := range map[string]string{
+		badEvent.ID.String(): "refused by the store",
+		noServiceID.String(): "metadata.service is missing",
+	} {
+		assert.Contains(t, logs.String(), `level=ERROR msg="redis queue consumer: event moved to dead-letter list" event_id=`+id+` reason="`+reason+`"`)
+	}
+}
+
+// AC-5: an unreadable and an oversized entry are removed with an error, and the event behind them
+// is stored. The size is written out, so raising the limit (1 MiB plus 1 KiB for the service
+// stamp) fails here.
+func TestRedisQueueConsumer_UnreadableEntries_RemovedAndLogged(t *testing.T) {
+	client, store, logs := newListRedis(), &fakeStore{}, &syncBuffer{}
+	_, err := client.LPush(context.Background(), "test:queue", "{broken", strings.Repeat("x", 1<<20+1<<10+1))
+	require.NoError(t, err)
+	pushEvent(t, client, "test:queue", &AuditEvent{Action: "valid"})
+
+	drainBatch(t, NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(logs)))
+
+	assert.Equal(t, []string{"valid"}, store.actions())
+	assert.Empty(t, client.GetListData("test:queue"))
+	assert.Empty(t, client.GetListData(DefaultFallbackDeadLetterKey))
+	assert.Contains(t, logs.String(), `level=ERROR msg="redis queue consumer: unreadable entry removed" reason="not an event: `)
+	assert.Contains(t, logs.String(), `level=ERROR msg="redis queue consumer: unreadable entry removed" reason="over the size limit of 1049600 bytes" raw_length=1049601`)
+}
+
+// A Redis that can't be read is retried with a growing wait, and an empty queue is read again
+// after the poll interval, without an error.
+func TestRedisQueueConsumer_WaitsBetweenReads(t *testing.T) {
+	for name, tc := range map[string]struct {
+		readErr error
+		reads   int // in the first 10 seconds
+		logged  bool
+	}{
+		"empty queue":  {nil, 6, false}, // every 2 seconds, from 0 on
+		"Redis failed": {errRedis, 4, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, logs := newListRedis(), &syncBuffer{}
+				client.failScript(readOldestScript, tc.readErr)
+				consumer := NewRedisQueueConsumer(DefaultRedisQueueConsumerConfig(), client, &fakeStore{}, bufTestLogger(logs))
+				require.NoError(t, consumer.Start(t.Context()))
+				defer func() { require.NoError(t, consumer.Shutdown(context.Background())) }()
+
+				time.Sleep(10*time.Second + time.Millisecond)
+				assert.Equal(t, tc.reads, client.evalCount(readOldestScript))
+				assert.Equal(t, tc.logged, strings.Contains(logs.String(), "level=ERROR"))
+			})
+		})
+	}
 }
