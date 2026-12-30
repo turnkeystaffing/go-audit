@@ -880,6 +880,7 @@ func TestRedisQueueConsumer_RemoveFails_EventsBehindStored(t *testing.T) {
 		time.Sleep(30 * time.Second)
 		assert.Empty(t, client.GetListData("test:queue"))
 		assert.Len(t, store.getEvents(), 251, "each stored once")
+		assert.NotContains(t, logs.String(), "unreadable entries", "there were none")
 	})
 }
 
@@ -936,6 +937,27 @@ func TestRedisQueueConsumer_RemoveFails_UnreadableEntryStays(t *testing.T) {
 		time.Sleep(30 * time.Second)
 		assert.Empty(t, client.GetListData("test:queue"))
 		assert.Equal(t, 1, strings.Count(logs.String(), "unreadable entry removed"))
+	})
+}
+
+// An error is logged only for entries that couldn't leave the queue: a retry that works logs none.
+func TestRedisQueueConsumer_RetryWorks_NoErrorLogged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, logs := newListRedis(), &syncBuffer{}
+		pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
+		client.failScript(removeScript, errRedis)
+		startConsumer(t, client, &fakeStore{}, logs)
+		time.Sleep(time.Second)
+		client.failScript(removeScript, nil)
+		time.Sleep(30 * time.Second)
+		require.Empty(t, client.GetListData("test:queue"))
+		assert.Equal(t, 1, strings.Count(logs.String(), "level=ERROR"), "the first failure")
+
+		_, err := client.LPush(context.Background(), "test:queue", "{broken")
+		require.NoError(t, err)
+		client.failScript(removeScript, errRedis)
+		time.Sleep(time.Second)
+		assert.Equal(t, 1, strings.Count(logs.String(), "stored events could not be removed"), "an unreadable entry is not a stored event")
 	})
 }
 
@@ -1250,6 +1272,13 @@ func TestRedisQueueConsumer_StoreTooSlowForAFullBatch_SmallerBatches(t *testing.
 		time.Sleep(time.Minute)
 		assert.Len(t, store.getEvents(), 100)
 	})
+}
+
+// After an error a batch is half as large, but never empty. It grows back slowly, so a store that is
+// too slow for full batches doesn't fail every second time, and up to the maximum.
+func TestRedisQueueConsumer_BatchSizeAfterErrors(t *testing.T) {
+	assert.Equal(t, []int{50, 1, 1}, []int{fewer(100), fewer(2), fewer(1)})
+	assert.Equal(t, []int{2, 3, 51, 100, 100}, []int{more(1), more(2), more(40), more(90), more(100)})
 }
 
 // The smallest batch is one event, also behind events that are stored but can't be removed.
