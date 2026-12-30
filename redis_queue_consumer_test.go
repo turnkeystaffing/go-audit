@@ -857,6 +857,7 @@ func TestRedisQueueConsumer_RemoveFails_EventsBehindStored(t *testing.T) {
 
 		time.Sleep(time.Second)
 		assert.Len(t, store.getEvents(), 250, "all stored at once, not one batch per retry")
+		assert.Equal(t, 3, store.callCount(), "each batch is stored once before the retry")
 		assert.Len(t, client.GetListData("test:queue"), 250)
 		assert.Contains(t, logs.String(), `level=ERROR msg="redis queue consumer: stored events could not be removed from the queue" events=100 unreadable_entries=0 error="redis: connection refused"`)
 
@@ -914,6 +915,7 @@ func TestRedisQueueConsumer_RemoveFails_UnreadableEntryStays(t *testing.T) {
 		startConsumer(t, client, store, logs)
 
 		time.Sleep(time.Second)
+		assert.Zero(t, store.callCount(), "there is nothing to store")
 		pushEvent(t, client, "test:queue", &AuditEvent{Action: "valid"})
 		time.Sleep(time.Second)
 		assert.Equal(t, []string{"valid"}, store.actions())

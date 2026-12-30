@@ -274,15 +274,15 @@ func (c *RedisQueueConsumer) runLoop(ctx context.Context) {
 		if read == 0 {
 			endReached = true
 		}
+		if retry || skip == 0 {
+			retryAt = time.Now().Add(retryLeftInterval)
+		}
 		if !retry {
 			skip += left
-		} else {
-			retryAt = time.Now().Add(retryLeftInterval)
-			// Try all of them again, unless there is still something behind them that was never
-			// read: with a slow store the loop might never reach it.
-			if endReached {
-				skip, endReached = left, false
-			}
+		} else if endReached {
+			// Try all of them again. Until the end was reached the loop goes on where it was: with
+			// a slow store it might never get there otherwise.
+			skip, endReached = left, false
 		}
 		if read == 0 {
 			delay := c.pollInterval
