@@ -139,6 +139,7 @@ type listRedis struct {
 	lost  map[string]error         // by script: its Eval does its work and then fails
 	evals map[string]int           // by script
 	limit map[string]time.Duration // by script: time its last Eval had left (-1 = no deadline)
+	most  map[string]int           // by script: the most bytes of entries one Eval was sent
 }
 
 func newListRedis() *listRedis {
@@ -149,6 +150,7 @@ func newListRedis() *listRedis {
 		errs:            map[string]error{},
 		lost:            map[string]error{},
 		limit:           map[string]time.Duration{},
+		most:            map[string]int{},
 		evals:           map[string]int{},
 	}
 }
@@ -200,6 +202,13 @@ func (c *listRedis) loseAnswer(script string, err error) {
 	c.lost[script] = err
 }
 
+// mostSent returns the most bytes of entries one Eval of a script was sent.
+func (c *listRedis) mostSent(script string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.most[script]
+}
+
 func (c *listRedis) evalCount(script string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -237,6 +246,12 @@ func (c *listRedis) Eval(ctx context.Context, script string, keys []string, args
 	if deadline, ok := ctx.Deadline(); ok {
 		c.limit[script] = time.Until(deadline)
 	}
+	size := 0
+	for _, arg := range args {
+		entry, _ := arg.(string)
+		size += len(entry)
+	}
+	c.most[script] = max(c.most[script], size)
 	if err := c.errs[script]; err != nil {
 		return nil, err
 	}

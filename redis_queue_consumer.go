@@ -291,6 +291,9 @@ func (c *RedisQueueConsumer) runLoop(ctx context.Context) {
 		if len(left) > 0 && !time.Now().Before(retryAt) {
 			left = c.retryLeft(ctx, left)
 			retryAt = time.Now().Add(retryLeftInterval)
+			if len(left) == 0 {
+				readAt = time.Time{} // there may be entries to read again
+			}
 		}
 		full := totalSize(left) >= maxLeftBytes
 		if !full && !time.Now().Before(readAt) {
@@ -494,7 +497,7 @@ func (c *RedisQueueConsumer) takeOff(ctx context.Context, entries []queueEntry, 
 	for len(toRemove) > 0 {
 		args, size := []interface{}{depth}, 0
 		for _, entry := range toRemove {
-			if size += entry.size; len(args) > maxBatchEvents || (len(args) > 1 && size > maxBatchBytes) {
+			if size += entry.size; len(args) > maxBatchEvents || size > maxBatchBytes {
 				break
 			}
 			args = append(args, entry.raw)

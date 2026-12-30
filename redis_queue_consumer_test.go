@@ -903,6 +903,9 @@ func TestRedisQueueConsumer_MoveFails_EventsBehindStored(t *testing.T) {
 		assert.Equal(t, []string{bad, noService}, client.GetListData("test:queue"), "only these stay")
 		assert.Empty(t, client.GetListData(DefaultFallbackDeadLetterKey))
 		assert.Equal(t, 1, strings.Count(logs.String(), "event could not be moved to dead-letter list, it stays in the queue\" event_id="+noServiceID.String()), "a retry logs one line for all")
+		assert.Contains(t, logs.String(), `level=ERROR msg="redis queue consumer: entries still can't leave the queue" entries=2 error="redis: connection refused"`)
+		assert.NotContains(t, logs.String(), "stored events could not be removed", "those were removed")
+		assert.Zero(t, client.evalCount(removeOversizedScript), "there was no such entry")
 		assert.Contains(t, logs.String(), `level=ERROR msg="redis queue consumer: event could not be moved to dead-letter list, it stays in the queue" event_id=`+noServiceID.String()+` reason="metadata.service is missing" dead_letter_key=audit:fallback:deadletter error="redis: connection refused"`)
 
 		client.failScript(deadLetterScript, nil)
@@ -949,7 +952,8 @@ func TestRedisQueueConsumer_RemoveWorksAgain_WholeQueueLeaves(t *testing.T) {
 		client.failScript(removeScript, errRedis)
 		cfg := defaultTestConfig()
 		cfg.PollInterval = time.Hour // the retry doesn't wait for it
-		consumer := NewRedisQueueConsumer(cfg, client, store, bufTestLogger(nil))
+		logs := &syncBuffer{}
+		consumer := NewRedisQueueConsumer(cfg, client, store, bufTestLogger(logs))
 		require.NoError(t, consumer.Start(context.Background()))
 		defer func() { require.NoError(t, consumer.Shutdown(context.Background())) }()
 		time.Sleep(5 * time.Second)
@@ -958,6 +962,7 @@ func TestRedisQueueConsumer_RemoveWorksAgain_WholeQueueLeaves(t *testing.T) {
 		client.failScript(removeScript, nil)
 		time.Sleep(30 * time.Second)
 		assert.Len(t, client.GetListData("test:queue"), 1, "only the event that can't be moved")
+		assert.Equal(t, 1, strings.Count(logs.String(), "event could not be moved"), "it isn't read again")
 	})
 }
 
@@ -1012,6 +1017,36 @@ func TestRedisQueueConsumer_RemoveAnswerLost_NoEventPassedOver(t *testing.T) {
 	})
 }
 
+// The same when the entries behind the ones that were passed over can never be moved: the consumer
+// notices that some had left already, and starts again from the oldest.
+func TestRedisQueueConsumer_RemoveAnswerLost_StartsAgainFromTheOldest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, store := newListRedis(), &fakeStore{}
+		for _, action := range []string{"first", "passed over"} {
+			for range 100 {
+				pushEvent(t, client, "test:queue", &AuditEvent{Action: action})
+			}
+		}
+		for range 100 {
+			pushRaw(t, client, "test:queue", nil) // can't be moved
+		}
+		client.failScript(deadLetterScript, errRedis)
+		client.loseAnswer(removeScript, errRedis)
+		cfg := defaultTestConfig()
+		cfg.PollInterval = time.Hour // it doesn't wait for this either
+		consumer := NewRedisQueueConsumer(cfg, client, store, bufTestLogger(nil))
+		require.NoError(t, consumer.Start(context.Background()))
+		defer func() { require.NoError(t, consumer.Shutdown(context.Background())) }()
+		time.Sleep(time.Second)
+		require.Len(t, store.getEvents(), 100)
+		client.loseAnswer(removeScript, nil)
+
+		time.Sleep(30 * time.Second)
+		assert.Len(t, store.getEvents(), 200)
+		assert.Len(t, client.GetListData("test:queue"), 100)
+	})
+}
+
 // Entries that can't leave the queue take limited memory: with too many of them the consumer waits.
 func TestRedisQueueConsumer_TooMuchLeft_Waits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -1023,6 +1058,7 @@ func TestRedisQueueConsumer_TooMuchLeft_Waits(t *testing.T) {
 		startConsumer(t, client, store, nil)
 		time.Sleep(time.Minute)
 		assert.InDelta(t, 64, len(store.getEvents()), 4)
+		assert.LessOrEqual(t, client.mostSent(removeScript), 4<<20, "a retry is sent in parts too")
 
 		client.failScript(removeScript, nil)
 		time.Sleep(15 * time.Second)
