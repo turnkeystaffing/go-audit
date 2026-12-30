@@ -759,7 +759,7 @@ func eventOfUnstampedSize(t *testing.T, size int) FinalAuditEvent {
 
 // An event the consumer accepted before the stamp existed (up to 1 MiB) must still be
 // accepted with the largest stamp: 100 characters, none of them JSON-escaped.
-func TestRedisQueueWriter_StampedEventAtOldLimit_ConsumerRoutesIt(t *testing.T) {
+func TestRedisQueueWriter_StampedEventAtOldLimit_ConsumerStoresIt(t *testing.T) {
 	client := newListRedis()
 	cfg := DefaultRedisQueueWriterConfig()
 	cfg.ServiceName = strings.Repeat("a", MaxServiceNameLength) // the longest stamp (no allowed character is JSON-escaped)

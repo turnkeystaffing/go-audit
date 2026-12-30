@@ -301,25 +301,33 @@ func (k sharedKeyRedis) oldestFirst(t *testing.T, key string) []string {
 func TestRedisQueueConsumer_Integration_ReadAndRemoveScripts(t *testing.T) {
 	k := newSharedKeyRedis(t, 0)
 	ctx := context.Background()
-	read := func(skip, count, maxBytes int) []interface{} {
-		reply, err := k.raw.Eval(ctx, readOldestScript, []string{k.queue}, skip, count, maxBytes).Result()
+	read := func(skip, count, maxBytes, maxSize int) []interface{} {
+		reply, err := k.raw.Eval(ctx, readOldestScript, []string{k.queue}, skip, count, maxBytes, maxSize).Result()
 		require.NoError(t, err)
 		return reply.([]interface{})
 	}
-	assert.Empty(t, read(0, 10, 100), "no queue")
-	require.NoError(t, k.raw.LPush(ctx, k.queue, "a", "b", "c", "a", "d").Err())
+	run := func(script string, args ...interface{}) int {
+		n, err := k.raw.Eval(ctx, script, []string{k.queue}, args...).Int()
+		require.NoError(t, err)
+		return n
+	}
+	assert.Empty(t, read(0, 10, 100, 10), "no queue")
+	require.NoError(t, k.raw.LPush(ctx, k.queue, "a", "b", "c", "a", "large", "d").Err())
 
-	assert.Equal(t, []interface{}{"a", "b", "c"}, read(0, 3, 100), "oldest first")
-	assert.Equal(t, []interface{}{"c", "a", "d"}, read(2, 10, 100), "behind the two oldest")
-	assert.Equal(t, []interface{}{"a", "b"}, read(0, 10, 2), "up to the size")
-	assert.Equal(t, []interface{}{"a"}, read(0, 10, 0), "never none")
-	assert.Empty(t, read(5, 10, 100), "behind the end")
-	assert.Equal(t, []string{"a", "b", "c", "a", "d"}, k.oldestFirst(t, k.queue), "reading removes nothing")
+	assert.Equal(t, []interface{}{"a", "b", "c"}, read(0, 3, 100, 10), "oldest first")
+	assert.Equal(t, []interface{}{"c", "a", "large", "d"}, read(2, 10, 100, 10), "behind the two oldest")
+	assert.Equal(t, []interface{}{"a", "b"}, read(0, 10, 2, 1), "up to the size")
+	assert.Equal(t, []interface{}{"a", int64(5)}, read(3, 10, 100, 4), "an entry over the limit ends the batch, as its length")
+	assert.Empty(t, read(6, 10, 100, 10), "behind the end")
+	assert.Equal(t, []string{"a", "b", "c", "a", "large", "d"}, k.oldestFirst(t, k.queue), "reading removes nothing")
 
-	removed, err := k.raw.Eval(ctx, removeScript, []string{k.queue}, "a", "gone", "c").Int()
-	require.NoError(t, err)
-	assert.Equal(t, 2, removed)
-	assert.Equal(t, []string{"b", "a", "d"}, k.oldestFirst(t, k.queue), "one entry for each value, the oldest")
+	assert.Equal(t, 2, run(removeScript, 3, "a", "gone", "c", "d"), "d is not among the three oldest")
+	assert.Equal(t, []string{"b", "a", "large", "d"}, k.oldestFirst(t, k.queue), "one entry for each value, the oldest")
+
+	assert.Zero(t, run(removeOversizedScript, 2, 4), "large is not among the two oldest")
+	require.NoError(t, k.raw.LPush(ctx, k.queue, "large").Err())
+	assert.Equal(t, 2, run(removeOversizedScript, 9, 4))
+	assert.Equal(t, []string{"b", "a", "d"}, k.oldestFirst(t, k.queue))
 }
 
 // AC-3: a move that fails leaves the entry in the queue and never puts it in the dead-letter list
@@ -340,10 +348,13 @@ func TestRedisQueueConsumer_Integration_DeadLetterScript(t *testing.T) {
 			require.NoError(t, k.raw.LPush(ctx, k.queue, "first", "bad", "last").Err())
 			client := limited(t, k, denied)
 			for range 2 {
-				require.Error(t, client.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, "bad", 60).Err())
+				require.Error(t, client.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Err())
 				assert.Equal(t, []string{"first", "bad", "last"}, k.oldestFirst(t, k.queue), "the entry stays")
+				if denied == "expire" {
+					assert.Empty(t, k.oldestFirst(t, k.dead), "nothing is stored without an expiry")
+				}
 			}
-			moved, err := k.raw.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, "bad", 60).Int()
+			moved, err := k.raw.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Int()
 			require.NoError(t, err)
 			assert.Equal(t, 1, moved, "it works again")
 			assert.Equal(t, []string{"first", "last"}, k.oldestFirst(t, k.queue))
@@ -355,16 +366,29 @@ func TestRedisQueueConsumer_Integration_DeadLetterScript(t *testing.T) {
 	t.Run("already moved by another instance", func(t *testing.T) {
 		k := newSharedKeyRedis(t, 0)
 		require.NoError(t, k.raw.LPush(ctx, k.queue, "other").Err())
-		moved, err := k.raw.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, "bad", 60).Int()
+		moved, err := k.raw.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Int()
 		require.NoError(t, err)
 		assert.Zero(t, moved)
 		assert.Empty(t, k.oldestFirst(t, k.dead))
 	})
 
+	for _, denied := range []string{"lpush", "lrem"} {
+		t.Run(denied+" fails: other entries still expire on time", func(t *testing.T) {
+			k := newSharedKeyRedis(t, 0)
+			require.NoError(t, k.raw.LPush(ctx, k.queue, "bad").Err())
+			require.NoError(t, k.raw.LPush(ctx, k.dead, "older").Err())
+			client := limited(t, k, denied)
+			require.Error(t, client.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Err())
+			require.NoError(t, k.raw.Expire(ctx, k.dead, 30*time.Second).Err())
+			require.Error(t, client.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Err())
+			assert.LessOrEqual(t, k.raw.TTL(ctx, k.dead).Val(), 30*time.Second, "a failed retry doesn't renew the TTL")
+		})
+	}
+
 	t.Run("no TTL", func(t *testing.T) {
 		k := newSharedKeyRedis(t, 0)
 		require.NoError(t, k.raw.LPush(ctx, k.queue, "bad").Err())
-		require.NoError(t, k.raw.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, "bad", 0).Err())
+		require.NoError(t, k.raw.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 0).Err())
 		assert.Equal(t, time.Duration(-1), k.raw.TTL(ctx, k.dead).Val(), "no expiry")
 	})
 }
@@ -422,4 +446,45 @@ func TestRedisQueueConsumer_Integration_TwoConsumers(t *testing.T) {
 	}
 	assert.ElementsMatch(t, want, got)
 	assert.Empty(t, k.oldestFirst(t, k.dead))
+}
+
+// AC-5: an entry far over the limit, larger than a whole batch, is removed without being sent, and
+// the event behind it is stored.
+func TestRedisQueueConsumer_Integration_HugeEntry(t *testing.T) {
+	consumer, k, store := setupRedisConsumer(t)
+	ctx := context.Background()
+	require.NoError(t, k.raw.LPush(ctx, k.queue, strings.Repeat("x", 20<<20)).Err())
+	valid := createTestFinalEvent()
+	require.NoError(t, newTestQueueWriter(t, k).WriteBatch(ctx, []FinalAuditEvent{valid}))
+
+	reply, err := consumer.readOldest(ctx, 0, maxBatchEvents)
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{int64(20 << 20)}, reply, "only its length is sent")
+
+	require.NoError(t, consumer.Start(ctx))
+	require.Eventually(t, func() bool { return k.raw.LLen(ctx, k.queue).Val() == 0 }, 10*time.Second, 50*time.Millisecond)
+	require.NoError(t, consumer.Shutdown(ctx))
+	require.Len(t, store.getEvents(), 1)
+	assert.Equal(t, valid.ID, store.getEvents()[0].ID)
+}
+
+// A full queue of 10,000 events is stored within 60 seconds. This is the consumer's share: the
+// audit service measures it with its database.
+func TestRedisQueueConsumer_Integration_FullQueue(t *testing.T) {
+	consumer, k, store := setupRedisConsumer(t)
+	ctx := context.Background()
+	writer := newTestQueueWriter(t, k)
+	for range 100 {
+		batch := make([]FinalAuditEvent, 100)
+		for i := range batch {
+			batch[i] = createTestFinalEvent()
+		}
+		require.NoError(t, writer.WriteBatch(ctx, batch))
+	}
+	start := time.Now()
+	require.NoError(t, consumer.Start(ctx))
+	require.Eventually(t, func() bool { return k.raw.LLen(ctx, k.queue).Val() == 0 }, time.Minute, 20*time.Millisecond)
+	t.Logf("10,000 events in %s", time.Since(start))
+	require.NoError(t, consumer.Shutdown(ctx))
+	assert.Len(t, store.getEvents(), 10_000)
 }
