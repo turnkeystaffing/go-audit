@@ -35,6 +35,10 @@ const (
 // list of one batch share one.
 const queueCommandTimeout = 5 * time.Second
 
+// retryLeftInterval is how long entries that couldn't leave the queue wait for the next try. With the
+// time a batch takes, it stays under 30 seconds.
+const retryLeftInterval = 20 * time.Second
+
 // readOldestScript returns the oldest entries of the queue, oldest first, and leaves them in it.
 // KEYS[1] is the queue; ARGV: how many of the oldest to skip, how many to return, and how many bytes
 // they may have together. One entry is returned whatever its size.
@@ -216,7 +220,10 @@ func (c *RedisQueueConsumer) Start(ctx context.Context) error {
 	return nil
 }
 
-// runLoop is the background goroutine that stores the queue's events, batch by batch.
+// runLoop is the background goroutine that stores the queue's events, batch by batch. Entries that
+// can't be removed or moved stay at the old end of the queue; the loop skips them, goes on behind
+// them, and tries them again every retryLeftInterval. A failed read or store stops it for a while
+// instead: the next batch would fail too.
 func (c *RedisQueueConsumer) runLoop(ctx context.Context) {
 	defer close(c.doneCh)
 	defer func() {
@@ -227,7 +234,12 @@ func (c *RedisQueueConsumer) runLoop(ctx context.Context) {
 		}
 	}()
 
-	var consecutiveErrors int
+	var (
+		consecutiveErrors int
+		skip              int       // entries left at the old end of the queue
+		retryAt           time.Time // when the oldest of them are tried again
+		endReached        bool      // since they were last all tried again
+	)
 	for {
 		select {
 		case <-c.stopCh:
@@ -239,10 +251,15 @@ func (c *RedisQueueConsumer) runLoop(ctx context.Context) {
 		default:
 		}
 
-		read, err := c.drainBatch(ctx)
-		switch {
-		case ctx.Err() != nil: // the next round ends the loop
-		case err != nil:
+		from, retry := skip, skip > 0 && !time.Now().Before(retryAt)
+		if retry {
+			from = 0
+		}
+		read, left, err := c.drainBatch(ctx, from)
+		if ctx.Err() != nil {
+			continue // ends the loop
+		}
+		if err != nil {
 			consecutiveErrors++
 			delay := calcBackoff(time.Second, 30*time.Second, consecutiveErrors-1)
 			c.log.Error("redis queue consumer: batch failed, its events stay in the queue, backing off",
@@ -250,11 +267,29 @@ func (c *RedisQueueConsumer) runLoop(ctx context.Context) {
 				"consecutive_errors", consecutiveErrors,
 				"backoff", delay)
 			c.wait(ctx, delay)
-		case read == 0:
-			consecutiveErrors = 0
-			c.wait(ctx, c.pollInterval)
-		default:
-			consecutiveErrors = 0
+			continue
+		}
+		consecutiveErrors = 0
+
+		if read == 0 {
+			endReached = true
+		}
+		if !retry {
+			skip += left
+		} else {
+			retryAt = time.Now().Add(retryLeftInterval)
+			// Try all of them again, unless there is still something behind them that was never
+			// read: with a slow store the loop might never reach it.
+			if endReached {
+				skip, endReached = left, false
+			}
+		}
+		if read == 0 {
+			delay := c.pollInterval
+			if skip > 0 {
+				delay = min(delay, time.Until(retryAt))
+			}
+			c.wait(ctx, delay)
 		}
 	}
 }
@@ -273,12 +308,13 @@ func (c *RedisQueueConsumer) wait(ctx context.Context, d time.Duration) {
 // badEntry is a queue entry that can never be stored, and why. An unreadable one has no event ID.
 type badEntry struct{ raw, id, reason string }
 
-// drainBatch stores a batch of the oldest events and then removes them from the queue. It returns
-// the number of entries read. After an error from the store nothing has left the queue.
-func (c *RedisQueueConsumer) drainBatch(ctx context.Context) (read int, err error) {
-	entries, err := c.readOldest(ctx)
+// drainBatch stores a batch of the oldest events behind the skipped ones and then removes them from
+// the queue. It returns the number of entries read, and how many of them are left in the queue
+// because they couldn't be removed or moved. After an error nothing has left the queue.
+func (c *RedisQueueConsumer) drainBatch(ctx context.Context, skip int) (read, left int, err error) {
+	entries, err := c.readOldest(ctx, skip)
 	if err != nil || len(entries) == 0 {
-		return 0, err
+		return 0, 0, err
 	}
 
 	var (
@@ -312,7 +348,7 @@ func (c *RedisQueueConsumer) drainBatch(ctx context.Context) (read int, err erro
 	if len(events) > 0 {
 		refused, err := c.store.Store(ctx, events)
 		if err != nil {
-			return len(entries), err
+			return 0, 0, err
 		}
 		slices.Sort(refused)
 		for _, i := range slices.Backward(refused) {
@@ -321,25 +357,16 @@ func (c *RedisQueueConsumer) drainBatch(ctx context.Context) (read int, err erro
 		}
 	}
 
-	for _, entry := range unreadable {
-		done = append(done, entry.raw)
-	}
-	if err := c.remove(ctx, done); err != nil {
-		return len(entries), err
-	}
-	for _, entry := range unreadable {
-		c.log.Error("redis queue consumer: unreadable entry removed",
-			"reason", entry.reason,
-			"raw_length", len(entry.raw))
-	}
-	return len(entries), c.deadLetter(ctx, dead)
+	left = c.remove(ctx, done, unreadable) + c.deadLetter(ctx, dead)
+	return len(entries), left, nil
 }
 
-// readOldest returns the oldest entries, oldest first, and leaves them in the queue.
-func (c *RedisQueueConsumer) readOldest(ctx context.Context) ([]string, error) {
+// readOldest returns the oldest entries behind the skipped ones, oldest first, and leaves them in
+// the queue.
+func (c *RedisQueueConsumer) readOldest(ctx context.Context, skip int) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, queueCommandTimeout)
 	defer cancel()
-	reply, err := c.redisClient.Eval(ctx, readOldestScript, []string{c.queueKey}, 0, maxBatchEvents, maxBatchBytes)
+	reply, err := c.redisClient.Eval(ctx, readOldestScript, []string{c.queueKey}, skip, maxBatchEvents, maxBatchBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read queue: %w", err)
 	}
@@ -351,21 +378,35 @@ func (c *RedisQueueConsumer) readOldest(ctx context.Context) ([]string, error) {
 	return entries, nil
 }
 
-// remove removes entries from the queue by value.
-func (c *RedisQueueConsumer) remove(ctx context.Context, entries []string) error {
-	if len(entries) == 0 {
-		return nil
+// remove removes the entries of stored events and the unreadable ones from the queue by value, and
+// logs the unreadable ones. It returns how many are left: all of them after an error. It also runs
+// when ctx has ended: the events are stored.
+func (c *RedisQueueConsumer) remove(ctx context.Context, stored []string, unreadable []badEntry) (left int) {
+	args := make([]interface{}, 0, len(stored)+len(unreadable))
+	for _, raw := range stored {
+		args = append(args, raw)
 	}
-	args := make([]interface{}, len(entries))
-	for i, entry := range entries {
-		args[i] = entry
+	for _, entry := range unreadable {
+		args = append(args, entry.raw)
 	}
-	ctx, cancel := context.WithTimeout(ctx, queueCommandTimeout)
+	if len(args) == 0 {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queueCommandTimeout)
 	defer cancel()
 	if _, err := c.redisClient.Eval(ctx, removeScript, []string{c.queueKey}, args...); err != nil {
-		return fmt.Errorf("remove from queue: %w", err)
+		c.log.Error("redis queue consumer: stored events could not be removed from the queue",
+			"events", len(stored),
+			"unreadable_entries", len(unreadable),
+			"error", err)
+		return len(args)
 	}
-	return nil
+	for _, entry := range unreadable {
+		c.log.Error("redis queue consumer: unreadable entry removed",
+			"reason", entry.reason,
+			"raw_length", len(entry.raw))
+	}
+	return 0
 }
 
 // invalidServiceReason returns why metadata.service can't be stored, or "" when it can.
@@ -384,18 +425,25 @@ func invalidServiceReason(metadata map[string]interface{}) string {
 	return ""
 }
 
-// deadLetter moves events to the dead-letter list and logs each at error level.
-func (c *RedisQueueConsumer) deadLetter(ctx context.Context, events []badEntry) error {
+// deadLetter moves events to the dead-letter list and logs each at error level. It returns how many
+// are left in the queue because the move failed. It also runs when ctx has ended, as remove does.
+func (c *RedisQueueConsumer) deadLetter(ctx context.Context, events []badEntry) (left int) {
 	var ttl int64 // whole seconds, rounded up; 0 sets none
 	if c.deadLetterTTL > 0 {
 		ttl = int64(1 + (c.deadLetterTTL-1)/time.Second)
 	}
-	ctx, cancel := context.WithTimeout(ctx, queueCommandTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queueCommandTimeout)
 	defer cancel()
 	for _, event := range events {
 		moved, err := c.redisClient.Eval(ctx, deadLetterScript, []string{c.queueKey, c.deadLetterKey}, event.raw, ttl)
 		if err != nil {
-			return fmt.Errorf("move event %s to dead-letter list: %w", event.id, err)
+			left++
+			c.log.Error("redis queue consumer: event could not be moved to dead-letter list, it stays in the queue",
+				"event_id", event.id,
+				"reason", event.reason,
+				"dead_letter_key", c.deadLetterKey,
+				"error", err)
+			continue
 		}
 		if moved != int64(1) {
 			continue // another instance moved and logged it
@@ -405,7 +453,7 @@ func (c *RedisQueueConsumer) deadLetter(ctx context.Context, events []badEntry) 
 			"reason", event.reason,
 			"dead_letter_key", c.deadLetterKey)
 	}
-	return nil
+	return left
 }
 
 // Shutdown stops the consumer goroutine and waits for it to exit. Idempotent.
