@@ -29,6 +29,8 @@ const defaultPIIRetentionTTL = 7 * 24 * time.Hour
 // AC-21). MaxQueueSize and QueueTTL therefore apply to that shared list: one producer's
 // burst counts against the others' room, and each push from a producer with a QueueTTL sets
 // the list's TTL to that producer's value (a producer with QueueTTL disabled leaves it).
+//
+// A Redis user with limited rights needs LLEN, LPUSH, EXPIRE, EVAL and PING.
 type RedisQueueWriterConfig struct {
 	ServiceName string // Producer service name stamped into each queued event's metadata.service (required)
 	QueueKey    string // Redis List key for fallback queue, stored as given whatever the client's prefix (default: "audit:fallback:queue")
@@ -136,8 +138,34 @@ func NewRedisQueueWriter(cfg RedisQueueWriterConfig, redisClient pkgredis.RedisC
 	}, nil
 }
 
-// WriteBatch serializes events to JSON and pushes them to the Redis List via LPUSH.
-// Returns errors on failure so the AuditRouter can apply its dispatch strategy.
+// pushWithTTLScript pushes the events and sets the queue's TTL in one step, so events that Redis
+// stores after the writer stopped waiting for the answer expire too: they hold personal data
+// (AIN-356 AC-11). KEYS[1] is the queue, ARGV[1] the TTL in seconds, the rest are the events.
+// It returns the list's length, as LPUSH does. One LPUSH per event: a call from Lua takes a limited
+// number of arguments. For a Redis user who may not run EXPIRE it ends before it has stored anything:
+// Redis 7 can be asked, and before that an EXPIRE on an empty queue tells, which does nothing else.
+const pushWithTTLScript = `if redis.acl_check_cmd then
+  if not redis.acl_check_cmd('EXPIRE', KEYS[1], ARGV[1]) then return redis.error_reply('NOPERM no permission to run expire') end
+elseif redis.call('LLEN', KEYS[1]) == 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+local n = 0
+for i = 2, #ARGV do n = redis.call('LPUSH', KEYS[1], ARGV[i]) end
+redis.call('EXPIRE', KEYS[1], ARGV[1])
+return n`
+
+// push stores the events in the queue, oldest first, and returns the list's new length. Each push
+// starts the queue's TTL again; without a QueueTTL it is left as it is.
+func (w *RedisQueueWriter) push(ctx context.Context, values []interface{}) (int64, error) {
+	if w.queueTTL <= 0 {
+		return w.redis.LPush(ctx, w.queueKey, values...)
+	}
+	ttl := int64(1 + (w.queueTTL-1)/time.Second) // whole seconds, rounded up: 0 would delete the queue
+	reply, err := w.redis.Eval(ctx, pushWithTTLScript, []string{w.queueKey}, append([]interface{}{ttl}, values...)...)
+	n, _ := reply.(int64) // the noop client answers nil: nothing stored
+	return n, err
+}
+
+// WriteBatch serializes events to JSON and pushes them to the Redis List via LPUSH, setting the
+// queue's TTL in the same step. Returns errors on failure so the AuditRouter can apply its dispatch strategy.
 func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) error {
 	if len(events) == 0 {
 		return nil
@@ -183,11 +211,11 @@ func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEv
 		values[i] = data
 	}
 
-	// Push all events in a single atomic LPUSH. Redis answers with the list's new length,
+	// Push all events in a single atomic step. Redis answers with the list's new length,
 	// at least the number pushed; less means nothing was stored (go-redis's noop client, also
 	// what a lazy client falls back to when Redis is unreachable, answers 0), and the router
 	// must try the next tier instead of counting the events delivered.
-	n, err := w.redis.LPush(ctx, w.queueKey, values...)
+	n, err := w.push(ctx, values)
 	if err != nil {
 		w.invalidateHealthCache()
 		return fmt.Errorf("redis queue writer: LPUSH failed: %w", err)
@@ -201,14 +229,6 @@ func (w *RedisQueueWriter) WriteBatch(ctx context.Context, events []FinalAuditEv
 	}
 	w.setNotStored(nil)
 	w.pushed.Store(true)
-
-	// Set TTL on queue key to bound PII retention (resets on each write)
-	if w.queueTTL > 0 {
-		if _, expErr := w.redis.Expire(ctx, w.queueKey, w.queueTTL); expErr != nil {
-			w.log.Warn("redis queue writer: failed to set queue TTL",
-				"error", expErr, "queue_key", w.queueKey, "ttl", w.queueTTL)
-		}
-	}
 
 	w.log.Debug("batch written to redis queue",
 		"writer", w.Name(),

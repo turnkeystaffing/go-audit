@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -26,12 +27,11 @@ var errRedis = errors.New("redis: connection refused")
 // mockRedisClientWithErrors wraps MockRedisClient to inject errors for specific operations.
 type mockRedisClientWithErrors struct {
 	*pkgredis.MockRedisClient
-	mu        sync.Mutex
-	lpushErr  error
-	llenErr   error
-	pingErr   error
-	expireErr error
-	lpushCnt  int
+	mu       sync.Mutex
+	lpushErr error
+	llenErr  error
+	pingErr  error
+	lpushCnt int
 }
 
 func newMockRedisWithErrors() *mockRedisClientWithErrors {
@@ -66,21 +66,6 @@ func (m *mockRedisClientWithErrors) LLen(ctx context.Context, key string) (int64
 		return 0, m.llenErr
 	}
 	return m.MockRedisClient.LLen(ctx, key)
-}
-
-func (m *mockRedisClientWithErrors) Expire(ctx context.Context, key string, expiration time.Duration) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.expireErr != nil {
-		return false, m.expireErr
-	}
-	return m.MockRedisClient.Expire(ctx, key, expiration)
-}
-
-func (m *mockRedisClientWithErrors) setExpireErr(err error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.expireErr = err
 }
 
 func (m *mockRedisClientWithErrors) setLLenErr(err error) {
@@ -419,7 +404,7 @@ func TestRedisQueueWriter_Shutdown_PushNotStored_SendsNoCommand(t *testing.T) {
 
 func TestRedisQueueWriter_Shutdown_AfterPush_LogsQueueDepth(t *testing.T) {
 	logBuf := &syncBuffer{}
-	w, err := NewRedisQueueWriter(withTestService(DefaultRedisQueueWriterConfig()), pkgredis.NewMockRedisClient(), bufTestLogger(logBuf))
+	w, err := NewRedisQueueWriter(withTestService(DefaultRedisQueueWriterConfig()), newQueueRedis(), bufTestLogger(logBuf))
 	require.NoError(t, err)
 	require.NoError(t, w.WriteBatch(context.Background(), []FinalAuditEvent{createTestFinalEvent()}))
 
@@ -597,6 +582,43 @@ func TestRedisQueueWriter_WriteBatch_SetsTTLAfterLPush(t *testing.T) {
 	// returns true for the queue key since LPush created it in listData.
 }
 
+// The expiry is set with the push, in seconds; a TTL below one doesn't become 0, which would delete
+// the queue.
+func TestRedisQueueWriter_WriteBatch_ExpirySetWithThePush(t *testing.T) {
+	for ttl, want := range map[time.Duration]time.Duration{7 * 24 * time.Hour: 7 * 24 * time.Hour, time.Microsecond: time.Second, 1500 * time.Millisecond: 2 * time.Second} {
+		redis := newExpireRecorder()
+		cfg := withTestService(DefaultRedisQueueWriterConfig())
+		cfg.QueueTTL = ttl
+		w, err := NewRedisQueueWriter(cfg, redis, testLogger())
+		require.NoError(t, err)
+		require.NoError(t, w.WriteBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+		got, _ := redis.expireFor(cfg.QueueKey)
+		assert.Equal(t, want, got)
+	}
+}
+
+// evalArgsRecorder keeps the arguments of the push script.
+type evalArgsRecorder struct {
+	queueRedis
+	args []interface{}
+}
+
+func (c *evalArgsRecorder) Unprefixed() pkgredis.RedisClient { return c }
+func (c *evalArgsRecorder) Eval(_ context.Context, _ string, _ []string, args ...interface{}) (interface{}, error) {
+	c.args = args
+	return int64(len(args) - 1), nil
+}
+
+func TestRedisQueueWriter_WriteBatch_LongestTTL_NoOverflow(t *testing.T) {
+	redis := &evalArgsRecorder{queueRedis: newQueueRedis()}
+	cfg := withTestService(DefaultRedisQueueWriterConfig())
+	cfg.QueueTTL = math.MaxInt64
+	w, err := NewRedisQueueWriter(cfg, redis, testLogger())
+	require.NoError(t, err)
+	require.NoError(t, w.WriteBatch(context.Background(), []FinalAuditEvent{makeTestFinalEvent()}))
+	assert.Equal(t, int64(9223372037), redis.args[0])
+}
+
 func TestRedisQueueWriter_WriteBatch_NoTTLWhenNegative(t *testing.T) {
 	mock := newMockRedisWithErrors()
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -612,24 +634,6 @@ func TestRedisQueueWriter_WriteBatch_NoTTLWhenNegative(t *testing.T) {
 }
 
 // --- QA-generated tests (Step 07) ---
-
-func TestRedisQueueWriter_WriteBatch_ExpireError_NonFatal(t *testing.T) {
-	mock := newMockRedisWithErrors()
-	mock.setExpireErr(errors.New("READONLY"))
-	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
-
-	cfg := DefaultRedisQueueWriterConfig()
-	w, err := NewRedisQueueWriter(withTestService(cfg), mock, log)
-	require.NoError(t, err)
-
-	events := []FinalAuditEvent{createTestFinalEvent()}
-	err = w.WriteBatch(context.Background(), events)
-
-	require.NoError(t, err, "Expire error should be non-fatal — events still delivered")
-
-	list := mock.GetListData("audit:fallback:queue")
-	assert.Len(t, list, 1, "event should be in queue despite Expire failure")
-}
 
 func TestRedisQueueWriter_WriteBatch_MarshalError(t *testing.T) {
 	mock := newMockRedisWithErrors()
@@ -756,7 +760,7 @@ func eventOfUnstampedSize(t *testing.T, size int) FinalAuditEvent {
 // An event the consumer accepted before the stamp existed (up to 1 MiB) must still be
 // accepted with the largest stamp: 100 characters, none of them JSON-escaped.
 func TestRedisQueueWriter_StampedEventAtOldLimit_ConsumerRoutesIt(t *testing.T) {
-	client := pkgredis.NewMockRedisClient()
+	client := newQueueRedis()
 	cfg := DefaultRedisQueueWriterConfig()
 	cfg.ServiceName = strings.Repeat("a", MaxServiceNameLength) // the longest stamp (no allowed character is JSON-escaped)
 	w, err := NewRedisQueueWriter(cfg, client, slog.New(slog.NewTextHandler(io.Discard, nil)))

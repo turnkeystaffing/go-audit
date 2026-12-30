@@ -78,8 +78,8 @@ func TestRedisQueueWriter_WriteBatch_NothingStoredIsAnError(t *testing.T) {
 // RedisQueueWriterConfig.Client is the writer's client whichever constructor gets the
 // config: NewRedisQueueWriter uses it over its argument, as NewProducerRouter does.
 func TestNewRedisQueueWriter_ConfigClientWins(t *testing.T) {
-	argument := pkgredis.NewMockRedisClient()
-	dedicated := pkgredis.NewMockRedisClient()
+	argument := newQueueRedis()
+	dedicated := newQueueRedis()
 	cfg := withTestService(DefaultRedisQueueWriterConfig())
 	cfg.Client = dedicated
 

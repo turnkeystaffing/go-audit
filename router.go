@@ -206,6 +206,8 @@ const criticalEventTimeout = 100 * time.Millisecond
 // Log sends an audit event for asynchronous processing.
 // This is used for routine events that should not block the caller.
 // The event is sent to a buffered channel and processed by a background worker.
+// When the buffer is full the event is written before Log returns, with DispatchChain to the
+// HTTPWriter only if no other writer takes it (see logBufferFull).
 //
 // If event.Critical is true, the event bypasses the async channel and is written
 // synchronously to all writers with a tight timeout. An error is returned only
@@ -259,7 +261,7 @@ func (r *AuditRouter) Log(ctx context.Context, event *AuditEvent) error {
 		if currentSize >= uint64(r.config.BufferSize) {
 			r.log.Error("audit buffer full, switching to synchronous write",
 				"action", event.Action)
-			return r.LogCritical(ctx, event)
+			return r.logBufferFull(ctx, event)
 		}
 	} else {
 		// Reset alert if we've dropped below threshold
@@ -276,13 +278,105 @@ func (r *AuditRouter) Log(ctx context.Context, event *AuditEvent) error {
 	if !sent {
 		r.log.Warn("failed to send event to channel, using synchronous write",
 			"action", event.Action)
-		return r.LogCritical(ctx, event)
+		return r.logBufferFull(ctx, event)
 	}
 	return nil
 }
 
+// bufferFullWriteTimeout limits the write to the Redis queue when Log has no buffer space and
+// another writer is left to try, so a Redis that hangs doesn't hold up the caller for each of its
+// commands. go-redis notices the limit while it waits for a free connection. While it waits for an
+// answer it does so only with ContextTimeoutEnabled; without it (the default) the wait ends with the
+// client's ReadTimeout (3 s by default). So with a Redis that doesn't answer and a default client the
+// caller waits about 3 s, or about 4 s when it first waits for a connection. A longer ReadTimeout
+// without ContextTimeoutEnabled makes the wait longer, and so does the first connection of a lazy
+// client. The FileWriter writes one batch at a time, so with many
+// callers at once each also waits for one file sync per caller before it: about 1,000 at once can take
+// more than 5 s, depending on the disk. If Redis stores the event after all, it is in the file too
+// and the audit service stores it once (AIN-356).
+const bufferFullWriteTimeout = time.Second
+
+// logBufferFull writes an event Log has no buffer space for on the caller's goroutine. A chain
+// tries the HTTPWriter last: an audit service that hangs is what fills the buffer, and waiting
+// for it here would hold up the caller for all of the writer's attempts (AIN-356). The Redis
+// queue or the file takes the event, from where it still reaches the service. Only when neither
+// does, the service is the event's last chance.
+func (r *AuditRouter) logBufferFull(ctx context.Context, event *AuditEvent) error {
+	if ctx.Err() != nil { // the caller is gone, but every writer can still take the event
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), bufferFullWriteTimeout)
+		defer cancel()
+	}
+	if r.config.DispatchStrategy != DispatchChain {
+		return r.writeSync(ctx, event) // Log has validated and counted the event
+	}
+	var writers, httpWriters []AuditWriter
+	for _, w := range r.GetWritersSnapshot() {
+		if _, isHTTP := w.(*HTTPWriter); isHTTP {
+			httpWriters = append(httpWriters, w)
+		} else {
+			writers = append(writers, w)
+		}
+	}
+	writers = append(writers, httpWriters...)
+
+	enriched, err := r.enrichEvent(ctx, event)
+	if err != nil {
+		r.log.Error("failed to enrich event",
+			"error", err,
+			"action", event.Action)
+		// Continue with the unenriched event, as LogCritical does
+	}
+	events := []FinalAuditEvent{enriched}
+	for i, w := range writers {
+		writeCtx, cancel := ctx, context.CancelFunc(func() {})
+		if _, isRedis := w.(*RedisQueueWriter); isRedis && i < len(writers)-1 {
+			writeCtx, cancel = context.WithTimeout(ctx, bufferFullWriteTimeout)
+		}
+		err := deliver(writeCtx, w, events)
+		cancel()
+		if err != nil {
+			r.log.Warn("buffer full: writer failed, trying next",
+				"writer", w.Name(),
+				"error", err,
+				"action", event.Action)
+			continue
+		}
+		r.metrics.EventsProcessed.Add(1)
+		return nil
+	}
+
+	r.metrics.EventsFailed.Add(1)
+	r.metrics.EventsLost.Add(1)
+	r.log.Error("buffer full: all writers failed, event lost",
+		"writer_count", len(writers),
+		"action", event.Action)
+	return fmt.Errorf("audit buffer full: all %d writers failed", len(writers))
+}
+
+// deliver writes events with w and returns an error when they may not be stored. The FileWriter's
+// WriteBatch hides a failed write, so its outcome is read another way (AIN-356 AC-14). A nil from
+// any other writer counts as stored.
+func deliver(ctx context.Context, w AuditWriter, events []FinalAuditEvent) error {
+	if fw, isFile := w.(*FileWriter); isFile {
+		return fw.writeBatch(ctx, events)
+	}
+	return w.WriteBatch(ctx, events)
+}
+
+// lostOf says how many of a batch's events a failed deliver left without a place.
+func lostOf(err error, batchSize int) int {
+	var partial *partialWriteError
+	if errors.As(err, &partial) {
+		return partial.lost
+	}
+	return batchSize
+}
+
 // trySendEvent attempts to send an event to the channel with a timeout.
-// Returns (true, nil) on success, (false, nil) on timeout, or (false, err) on context cancel.
+// Returns (true, nil) on success, (false, err) after a shutdown, and (false, nil) on timeout or when
+// ctx ends first: the event has no buffer space then either, and the caller writes it another way.
+// With space it is taken, also when ctx has already ended.
 // Holds sendMu.RLock to prevent Shutdown() from closing the channel mid-send.
 func (r *AuditRouter) trySendEvent(ctx context.Context, event *AuditEvent) (sent bool, err error) {
 	r.sendMu.RLock()
@@ -293,23 +387,35 @@ func (r *AuditRouter) trySendEvent(ctx context.Context, event *AuditEvent) (sent
 		return false, errors.New("audit router shut down")
 	}
 
+	entry := eventEntry{ctx: ctx, event: event}
 	select {
-	case r.eventChannel <- eventEntry{ctx: ctx, event: event}:
-		// Increment pending count and update high water mark atomically.
-		// This is race-free: pending is incremented before the worker can
-		// decrement it, so the high water mark is never underreported.
-		pending := r.bufferPending.Add(1)
-		for {
-			oldMax := r.metrics.BufferHighWater.Load()
-			if pending <= oldMax || r.metrics.BufferHighWater.CompareAndSwap(oldMax, pending) {
-				break
-			}
-		}
+	case r.eventChannel <- entry:
+		r.countPending()
+		return true, nil
+	default: // no space at the moment
+	}
+	select {
+	case r.eventChannel <- entry:
+		r.countPending()
 		return true, nil
 	case <-ctx.Done():
-		return false, ctx.Err()
+		return false, nil
 	case <-time.After(100 * time.Millisecond):
 		return false, nil
+	}
+}
+
+// countPending counts an event put into the buffer.
+func (r *AuditRouter) countPending() {
+	// Increment pending count and update high water mark atomically.
+	// This is race-free: pending is incremented before the worker can
+	// decrement it, so the high water mark is never underreported.
+	pending := r.bufferPending.Add(1)
+	for {
+		oldMax := r.metrics.BufferHighWater.Load()
+		if pending <= oldMax || r.metrics.BufferHighWater.CompareAndSwap(oldMax, pending) {
+			break
+		}
 	}
 }
 
@@ -319,7 +425,7 @@ func (r *AuditRouter) trySendEvent(ctx context.Context, event *AuditEvent) (sent
 //
 // Dispatch behavior depends on config.DispatchStrategy:
 //   - DispatchFanOut: writes to all critical writers, then non-critical (best-effort).
-//     Returns error if ANY critical writer fails.
+//     Returns error if ANY critical writer fails, or if no writer stored the event.
 //   - DispatchChain: tries writers sequentially in registration order, stops on first success.
 //     Returns error only if ALL writers fail.
 func (r *AuditRouter) LogCritical(ctx context.Context, event *AuditEvent) error {
@@ -332,8 +438,11 @@ func (r *AuditRouter) LogCritical(ctx context.Context, event *AuditEvent) error 
 	}
 
 	r.metrics.EventsReceived.Add(1)
+	return r.writeSync(ctx, event)
+}
 
-	// Enrich the event
+// writeSync enriches a validated, counted event and writes it on the caller's goroutine.
+func (r *AuditRouter) writeSync(ctx context.Context, event *AuditEvent) error {
 	enriched, err := r.enrichEvent(ctx, event)
 	if err != nil {
 		r.log.Error("failed to enrich critical event",
@@ -351,17 +460,20 @@ func (r *AuditRouter) LogCritical(ctx context.Context, event *AuditEvent) error 
 }
 
 // logCriticalFanOut writes to all critical writers, then non-critical (best-effort).
-// Returns error if ANY critical writer fails.
+// Returns error if ANY critical writer fails, or if no writer stored the event.
 func (r *AuditRouter) logCriticalFanOut(ctx context.Context, event *AuditEvent, enriched FinalAuditEvent) error {
 	// Write to all critical writers synchronously
-	var writeErrors []error
+	var writeErrors, otherErrors []error
+	stored := false
 	for _, writer := range r.criticalWriters {
-		if err := writer.WriteBatch(ctx, []FinalAuditEvent{enriched}); err != nil {
+		if err := deliver(ctx, writer, []FinalAuditEvent{enriched}); err != nil {
 			r.log.Error("critical writer failed",
 				"writer", writer.Name(),
 				"error", err,
 				"action", event.Action)
 			writeErrors = append(writeErrors, fmt.Errorf("%s: %w", writer.Name(), err))
+		} else {
+			stored = true
 		}
 	}
 
@@ -376,13 +488,25 @@ func (r *AuditRouter) logCriticalFanOut(ctx context.Context, event *AuditEvent, 
 	r.mu.RUnlock()
 
 	for _, writer := range nonCriticalWriters {
-		if err := writer.WriteBatch(ctx, []FinalAuditEvent{enriched}); err != nil {
-			// Log but don't fail for non-critical writers
+		if err := deliver(ctx, writer, []FinalAuditEvent{enriched}); err != nil {
+			// Log but don't fail for non-critical writers, unless nothing stored the event
+			otherErrors = append(otherErrors, fmt.Errorf("%s: %w", writer.Name(), err))
 			r.log.Warn("non-critical writer failed",
 				"writer", writer.Name(),
 				"error", err,
 				"action", event.Action)
+		} else {
+			stored = true
 		}
+	}
+
+	if writers := len(r.criticalWriters) + len(nonCriticalWriters); !stored {
+		r.metrics.EventsFailed.Add(1)
+		r.metrics.EventsLost.Add(1)
+		r.log.Error("audit event lost: all writers failed",
+			"writer_count", writers,
+			"action", event.Action)
+		return fmt.Errorf("critical audit write failed: all %d writers failed: %w", writers, errors.Join(append(writeErrors, otherErrors...)...))
 	}
 
 	// Only return errors from critical writers
@@ -403,7 +527,7 @@ func (r *AuditRouter) logCriticalChain(ctx context.Context, event *AuditEvent, e
 	r.mu.RUnlock()
 
 	for _, w := range writers {
-		if err := w.WriteBatch(ctx, []FinalAuditEvent{enriched}); err != nil {
+		if err := deliver(ctx, w, []FinalAuditEvent{enriched}); err != nil {
 			r.log.Warn("LogCritical chain dispatch: writer failed, trying next",
 				"writer", w.Name(),
 				"error", err,
@@ -504,7 +628,7 @@ func (r *AuditRouter) writeCriticalFanOut(critCtx context.Context, event *AuditE
 						"action", event.Action)
 				}
 			}()
-			if wErr := w.WriteBatch(critCtx, []FinalAuditEvent{enriched}); wErr != nil {
+			if wErr := deliver(critCtx, w, []FinalAuditEvent{enriched}); wErr != nil {
 				mu.Lock()
 				errList = append(errList, fmt.Sprintf("%s: %v", w.Name(), wErr))
 				mu.Unlock()
@@ -550,7 +674,7 @@ func (r *AuditRouter) writeCriticalChain(critCtx context.Context, event *AuditEv
 			break
 		}
 
-		if wErr := w.WriteBatch(critCtx, []FinalAuditEvent{enriched}); wErr != nil {
+		if wErr := deliver(critCtx, w, []FinalAuditEvent{enriched}); wErr != nil {
 			errList = append(errList, fmt.Sprintf("%s: %v", w.Name(), wErr))
 			r.log.Warn("critical chain dispatch: writer failed, trying next",
 				"writer", w.Name(),
@@ -874,7 +998,8 @@ func (r *AuditRouter) processBatch(entries []eventEntry) {
 func (r *AuditRouter) processBatchFanOut(writers []AuditWriter, enrichedEvents []FinalAuditEvent) {
 	var wg sync.WaitGroup
 	var criticalFailed atomic.Bool
-	var anyWriterSucceeded atomic.Bool
+	var mu sync.Mutex
+	lost := len(enrichedEvents) // events no writer stored
 
 	for _, writer := range writers {
 		wg.Add(1)
@@ -884,7 +1009,15 @@ func (r *AuditRouter) processBatchFanOut(writers []AuditWriter, enrichedEvents [
 			writeCtx, cancel := context.WithTimeout(r.rootCtx, 10*time.Second)
 			defer cancel()
 
-			if err := w.WriteBatch(writeCtx, enrichedEvents); err != nil {
+			err := deliver(writeCtx, w, enrichedEvents)
+			mu.Lock()
+			if err == nil {
+				lost = 0
+			} else {
+				lost = min(lost, lostOf(err, len(enrichedEvents)))
+			}
+			mu.Unlock()
+			if err != nil {
 				if r.IsCriticalWriter(w.Name()) {
 					r.log.Error("critical writer failed in batch",
 						"writer", w.Name(),
@@ -898,7 +1031,6 @@ func (r *AuditRouter) processBatchFanOut(writers []AuditWriter, enrichedEvents [
 						"batch_size", len(enrichedEvents))
 				}
 			} else {
-				anyWriterSucceeded.Store(true)
 				r.log.Debug("batch written successfully",
 					"writer", w.Name(),
 					"batch_size", len(enrichedEvents))
@@ -910,17 +1042,20 @@ func (r *AuditRouter) processBatchFanOut(writers []AuditWriter, enrichedEvents [
 	batchSize := uint64(len(enrichedEvents))
 
 	// Track total writer failure for non-critical event loss detection (FR13)
-	if !anyWriterSucceeded.Load() && len(writers) > 0 {
-		r.metrics.EventsLost.Add(batchSize)
+	if lost > 0 {
+		r.metrics.EventsLost.Add(uint64(lost))
 		r.log.Error("non-critical audit events lost: all writers failed",
-			"batch_size", batchSize)
+			"batch_size", batchSize,
+			"lost", lost)
 	}
 
 	if criticalFailed.Load() {
 		r.metrics.EventsFailed.Add(batchSize)
 	} else {
-		r.metrics.EventsProcessed.Add(batchSize)
-		r.metrics.EventsInLastInterval.Add(batchSize)
+		stored := batchSize - uint64(lost)
+		r.metrics.EventsFailed.Add(uint64(lost))
+		r.metrics.EventsProcessed.Add(stored)
+		r.metrics.EventsInLastInterval.Add(stored)
 	}
 }
 
@@ -928,10 +1063,11 @@ func (r *AuditRouter) processBatchFanOut(writers []AuditWriter, enrichedEvents [
 // This implements the producer-side ordered fallback: HTTP → Redis → File.
 func (r *AuditRouter) processBatchChain(writers []AuditWriter, enrichedEvents []FinalAuditEvent) {
 	batchSize := uint64(len(enrichedEvents))
+	lost := batchSize // events no writer stored
 
 	for _, w := range writers {
 		writeCtx, cancel := context.WithTimeout(r.rootCtx, 10*time.Second)
-		err := w.WriteBatch(writeCtx, enrichedEvents)
+		err := deliver(writeCtx, w, enrichedEvents)
 		cancel()
 
 		if err == nil {
@@ -943,6 +1079,7 @@ func (r *AuditRouter) processBatchChain(writers []AuditWriter, enrichedEvents []
 			return
 		}
 
+		lost = min(lost, uint64(lostOf(err, len(enrichedEvents))))
 		r.log.Warn("chain dispatch: writer failed, trying next",
 			"writer", w.Name(),
 			"error", err,
@@ -950,11 +1087,14 @@ func (r *AuditRouter) processBatchChain(writers []AuditWriter, enrichedEvents []
 	}
 
 	// All writers failed
-	r.metrics.EventsFailed.Add(batchSize)
-	r.metrics.EventsLost.Add(batchSize)
+	r.metrics.EventsFailed.Add(lost)
+	r.metrics.EventsLost.Add(lost)
+	r.metrics.EventsProcessed.Add(batchSize - lost)
+	r.metrics.EventsInLastInterval.Add(batchSize - lost)
 	r.log.Error("chain dispatch: all writers failed, events lost",
 		"writer_count", len(writers),
-		"batch_size", batchSize)
+		"batch_size", batchSize,
+		"lost", lost)
 }
 
 // enrichEvent runs all registered enrichers on an event and returns a FinalAuditEvent.

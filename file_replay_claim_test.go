@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -687,7 +688,7 @@ func TestFileReplay_ClaimedFileFailingReplay_QuarantinedAfterRetryLimit(t *testi
 	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
 	fr.maxFileRetries = 1
 
-	writePoisonJSONL(t, dir, "audit-2026-01-01.jsonl")
+	writePoisonJSONL(t, fr, dir, "audit-2026-01-01.jsonl")
 	ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
 
 	require.Error(t, fr.replayFiles(context.Background()))
@@ -710,7 +711,7 @@ func TestFileReplay_QuarantineMoveFails_StaysCountedAndSkipped(t *testing.T) {
 
 	// 215+27 = 242-byte stem: the claimed name fits, "<stem>.<19 digits>.jsonl" (268) doesn't.
 	stuck := strings.Repeat("a", 215) + ".replay-1700000000000000000.jsonl"
-	writePoisonJSONL(t, dir, stuck) // can't be read: counted
+	writePoisonJSONL(t, fr, dir, stuck) // can't be read: counted
 	ageFile(t, filepath.Join(dir, stuck))
 	require.Error(t, fr.replayFiles(context.Background()))
 	require.Equal(t, 1, fr.fileRetries[stuck])
@@ -884,23 +885,18 @@ func TestFileReplay_PathFailure_StopsTheRun(t *testing.T) {
 }
 
 // A file that can't be removed after its events were sent is a local failure: not counted,
-// the run goes on, and it is sent again next run.
-func TestFileReplay_RemoveFails_SkippedNotCountedSentAgain(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root can remove in a read-only directory")
-	}
+// the run goes on, and the next run only removes it (AIN-356 AC-6).
+func TestFileReplay_RemoveFails_SkippedNotCountedOnlyRemovedNextRun(t *testing.T) {
 	dir := t.TempDir()
 	srv := newTestAuditServer(t)
 	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
 	first, second := makeTestFinalEvent(), makeTestFinalEvent()
-	// already claimed: no rename needed, so only the remove needs write access
 	writeTestJSONL(t, dir, "audit-2026-01-01.replay-1700000000000000000.jsonl", []FinalAuditEvent{first})
 	writeTestJSONL(t, dir, "audit-2026-01-02.replay-1700000000000000000.jsonl", []FinalAuditEvent{second})
 	for _, name := range jsonlFiles(t, dir) {
 		ageFile(t, filepath.Join(dir, name))
 	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	require.NoError(t, os.Chmod(dir, 0o500))
+	fr.remove = func(string) error { return os.ErrPermission }
 
 	err := fr.replayFiles(context.Background())
 	require.Error(t, err)
@@ -908,9 +904,9 @@ func TestFileReplay_RemoveFails_SkippedNotCountedSentAgain(t *testing.T) {
 	assert.Equal(t, []string{first.ID.String(), second.ID.String()}, receivedIDs(srv), "the run went on to the second file")
 	assert.Empty(t, fr.fileRetries, "not counted")
 
-	require.NoError(t, os.Chmod(dir, 0o700))
+	fr.remove = os.Remove
 	require.NoError(t, fr.replayFiles(context.Background()))
-	assert.Len(t, receivedIDs(srv), 4, "sent again, then removed")
+	assert.Equal(t, int32(2), srv.batchCalls.Load(), "nothing sent again")
 	assert.Empty(t, jsonlFiles(t, dir))
 }
 
@@ -935,7 +931,7 @@ func TestFileReplay_CanceledBetweenFiles_KeepsTheSummary(t *testing.T) {
 	dir := t.TempDir()
 	srv := newTestAuditServer(t)
 	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
-	writePoisonJSONL(t, dir, "audit-2026-01-01.jsonl") // can't be read: skipped, the run goes on
+	writePoisonJSONL(t, fr, dir, "audit-2026-01-01.jsonl") // can't be read: skipped, the run goes on
 	writeTestJSONL(t, dir, "audit-2026-01-02.jsonl", []FinalAuditEvent{makeTestFinalEvent()})
 	for _, name := range jsonlFiles(t, dir) {
 		ageFile(t, filepath.Join(dir, name))
@@ -943,7 +939,7 @@ func TestFileReplay_CanceledBetweenFiles_KeepsTheSummary(t *testing.T) {
 
 	err := fr.replayFiles(&canceledAfterFirstCheck{Context: context.Background()})
 	require.ErrorIs(t, err, context.Canceled)
-	assert.Contains(t, err.Error(), "file replayer: 1 file(s) could not be replayed this run, first: scan file: ")
+	assert.Contains(t, err.Error(), "file replayer: 1 file(s) could not be replayed this run, first: read file: ")
 	assert.Empty(t, receivedIDs(srv), "canceled before the second file")
 }
 
@@ -1017,17 +1013,17 @@ func TestFileReplay_TokenError_NotCounted(t *testing.T) {
 	assert.Len(t, jsonlFiles(t, dir), 1, "kept for a later replay")
 }
 
-// The only failure counted against a file is one in the file: a line the replayer can't read.
+// The only failure counted against a file is one in the file: reading it fails.
 // It is counted (with the log's level, file, count and cause), the run goes on to the next
 // file, and the file is quarantined after maxFileRetries.
-func TestFileReplay_UnreadableLine_CountedAndQuarantined(t *testing.T) {
+func TestFileReplay_ReadingFails_CountedAndQuarantined(t *testing.T) {
 	dir := t.TempDir()
 	srv := newTestAuditServer(t)
 	fr := newTestFileReplayer(t, dir, newTestHTTPWriter(t, srv.server.URL))
 	fr.maxFileRetries = 1
 	logs := &syncBuffer{}
 	fr.log = bufTestLogger(logs)
-	writePoisonJSONL(t, dir, "audit-2026-01-01.jsonl")
+	writePoisonJSONL(t, fr, dir, "audit-2026-01-01.jsonl")
 	ageFile(t, filepath.Join(dir, "audit-2026-01-01.jsonl"))
 	good := makeTestFinalEvent()
 	writeTestJSONL(t, dir, "audit-2026-01-02.jsonl", []FinalAuditEvent{good})
@@ -1035,10 +1031,10 @@ func TestFileReplay_UnreadableLine_CountedAndQuarantined(t *testing.T) {
 
 	err := fr.replayFiles(context.Background())
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "file replayer: 1 file(s) could not be replayed this run, first: scan file: ")
-	assert.ErrorIs(t, err, bufio.ErrTooLong, "the summary unwraps to its first cause")
+	assert.Contains(t, err.Error(), "file replayer: 1 file(s) could not be replayed this run, first: read file: ")
+	assert.ErrorIs(t, err, syscall.EISDIR, "the summary unwraps to its first cause")
 	require.Len(t, fr.fileRetries, 1, "counted")
-	for _, want := range []string{`level=WARN msg="file replayer: file replay failed" file=audit-2026-01-01.replay-`, "counted=true retry_count=1", `error="file replayer: scan file: `} {
+	for _, want := range []string{`level=WARN msg="file replayer: file replay failed" file=audit-2026-01-01.replay-`, "counted=true retry_count=1", `error="file replayer: read file: `} {
 		assert.Contains(t, logs.String(), want)
 	}
 	assert.Equal(t, []string{good.ID.String()}, receivedIDs(srv), "the run went on to the next file")

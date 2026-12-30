@@ -263,8 +263,8 @@ func TestFileWriter_WriteBatch(t *testing.T) {
 		err = writer.WriteBatch(context.Background(), finalEvents)
 		assert.NoError(t, err)
 
-		// After writes complete successfully, file should be open
-		assert.NotNil(t, writer.currentFile)
+		// Each event filled its file, so each has its own
+		assert.Len(t, jsonlFiles(t, tmpDir), 6)
 	})
 
 	t.Run("logs debug message with batch statistics", func(t *testing.T) {

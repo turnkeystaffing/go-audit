@@ -13,6 +13,12 @@ import (
 // RedisQueueWriter → FileWriter. When neither is: two-tier chain HTTPWriter → FileWriter
 // (Redis skipped entirely). The queue uses RedisQueue.Client when set, else RedisClient;
 // either way its key is stored as configured, without the client's prefix (AIN-347 AC-21).
+//
+// Give the queue's client a ReadTimeout of at most 3 s (0 is go-redis's default, 3 s), or turn on
+// its ContextTimeoutEnabled. Otherwise, with a full event buffer and a Redis that doesn't answer,
+// Log waits for the whole ReadTimeout before it writes the event to the file (AIN-356 AC-10). Don't
+// use go-redis's negative values: -1 waits forever without ContextTimeoutEnabled, -2 also with it.
+// The factory of a lazy client needs a time limit of its own.
 type ProducerRouterConfig struct {
 	HTTP          HTTPWriterConfig         // HTTPWriter configuration (BaseURL, ServiceName, etc.)
 	TokenProvider authclient.TokenProvider // OAuth token provider for HTTPWriter authentication

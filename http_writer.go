@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -116,7 +118,7 @@ type httpIngestionResponse struct {
 // httpIngestionError describes a per-event rejection from the audit service.
 // Matches internal/audit/gateway/dto/ingestion.go:IngestionError.
 type httpIngestionError struct {
-	Index     int    `json:"index"`
+	Index     *int   `json:"index"`
 	EventID   string `json:"event_id,omitempty"`
 	Reason    string `json:"reason"`
 	Retryable bool   `json:"retryable"`
@@ -241,16 +243,9 @@ func (w *HTTPWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 		return nil
 	}
 
-	// Convert events to wire format
-	dtos := make([]httpEventDTO, len(events))
-	for i, event := range events {
-		dtos[i] = finalEventToDTO(event, w.serviceName)
-	}
-
-	// Marshal request body
-	body, err := json.Marshal(httpBatchRequest{Events: dtos})
+	body, err := w.encodeBatch(events)
 	if err != nil {
-		return fmt.Errorf("http writer: marshal error: %w", err)
+		return err
 	}
 
 	// Retry loop — token fetched per attempt so background refresh is picked up between retries
@@ -280,7 +275,7 @@ func (w *HTTPWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 			return fmt.Errorf("http writer: token error: %w", err)
 		}
 
-		lastErr = w.doRequest(ctx, body, token, len(events))
+		_, lastErr = w.doRequest(ctx, body, token, len(events))
 		if lastErr == nil {
 			return nil
 		}
@@ -299,11 +294,74 @@ func (w *HTTPWriter) WriteBatch(ctx context.Context, events []FinalAuditEvent) e
 	return lastErr
 }
 
-// doRequest executes a single HTTP POST to the batch endpoint.
-func (w *HTTPWriter) doRequest(ctx context.Context, body []byte, token string, eventCount int) error {
+// writeBatchOnce sends a batch with one request, for the FileReplayer, which does its own pacing
+// and retries. It returns the indexes of the events the audit service refused in a 202. Live events
+// go through WriteBatch.
+func (w *HTTPWriter) writeBatchOnce(ctx context.Context, events []FinalAuditEvent) (refused []int, err error) {
+	body, err := w.encodeBatch(events)
+	if err != nil {
+		return nil, err
+	}
+	token, err := w.tokenProvider.Token(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("http writer: token error: %w", err)
+	}
+	resp, err := w.doRequest(ctx, body, token, len(events))
+	if err != nil {
+		w.invalidateHealthCache()
+		return nil, err
+	}
+	return refusedIndexes(resp, events), nil
+}
+
+// refusedIndexes says which events a 202 refused: by index when it fits the event ID, else by ID. When the answer doesn't
+// name them all, every event counts as refused: the caller keeps those, and one kept too many does no
+// harm.
+func refusedIndexes(resp httpIngestionResponse, events []FinalAuditEvent) []int {
+	if resp.Rejected <= 0 && len(resp.Errors) == 0 {
+		return nil
+	}
+	named := make(map[int]bool, len(resp.Errors))
+	for _, e := range resp.Errors {
+		if e.Index != nil && *e.Index >= 0 && *e.Index < len(events) &&
+			(e.EventID == "" || events[*e.Index].ID.String() == e.EventID) {
+			named[*e.Index] = true
+			continue
+		}
+		for i, event := range events { // every one, as an ID can be there twice
+			if e.EventID != "" && event.ID.String() == e.EventID {
+				named[i] = true
+			}
+		}
+	}
+	if len(named) < max(resp.Rejected, len(resp.Errors)) {
+		named = make(map[int]bool, len(events))
+		for i := range events {
+			named[i] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(named))
+}
+
+// encodeBatch builds the request body for the batch endpoint.
+func (w *HTTPWriter) encodeBatch(events []FinalAuditEvent) ([]byte, error) {
+	dtos := make([]httpEventDTO, len(events))
+	for i, event := range events {
+		dtos[i] = finalEventToDTO(event, w.serviceName)
+	}
+	body, err := json.Marshal(httpBatchRequest{Events: dtos})
+	if err != nil {
+		return nil, fmt.Errorf("http writer: marshal error: %w", err)
+	}
+	return body, nil
+}
+
+// doRequest executes a single HTTP POST to the batch endpoint. It returns the answer of a 202, which
+// stores the batch except for the events it names as refused.
+func (w *HTTPWriter) doRequest(ctx context.Context, body []byte, token string, eventCount int) (answer httpIngestionResponse, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.batchURL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("http writer: request creation error: %w", err)
+		return answer, fmt.Errorf("http writer: request creation error: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -311,7 +369,7 @@ func (w *HTTPWriter) doRequest(ctx context.Context, body []byte, token string, e
 
 	resp, err := w.client.Do(req)
 	if err != nil {
-		return &retryableError{err: fmt.Errorf("http writer: network error: %w", err)}
+		return answer, &retryableError{err: fmt.Errorf("http writer: network error: %w", err)}
 	}
 	defer resp.Body.Close()
 
@@ -321,7 +379,12 @@ func (w *HTTPWriter) doRequest(ctx context.Context, body []byte, token string, e
 	if resp.StatusCode == http.StatusAccepted {
 		// Parse response to check for rejections
 		var ingestionResp httpIngestionResponse
-		if err := json.Unmarshal(respBody, &ingestionResp); err == nil && ingestionResp.Rejected > 0 {
+		if err := json.Unmarshal(respBody, &ingestionResp); err != nil {
+			w.log.Warn("http writer: the audit service's 202 can't be read, counting the batch as stored",
+				"error", err,
+				"total_sent", eventCount)
+			ingestionResp = httpIngestionResponse{}
+		} else if ingestionResp.Rejected > 0 {
 			attrs := []any{
 				"accepted", ingestionResp.Accepted,
 				"rejected", ingestionResp.Rejected,
@@ -337,7 +400,7 @@ func (w *HTTPWriter) doRequest(ctx context.Context, body []byte, token string, e
 			}
 			w.log.Warn("http writer: audit service rejected some events", attrs...)
 		}
-		return nil
+		return ingestionResp, nil
 	}
 
 	// Non-2xx responses
@@ -348,15 +411,15 @@ func (w *HTTPWriter) doRequest(ctx context.Context, body []byte, token string, e
 		// 429 — extract Retry-After if present
 		if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
 			if seconds, err := strconv.Atoi(retryAfter); err == nil && seconds > 0 {
-				return &retryableError{err: statusErr, retryAfter: time.Duration(seconds) * time.Second}
+				return answer, &retryableError{err: statusErr, retryAfter: time.Duration(seconds) * time.Second}
 			}
 		}
-		return &retryableError{err: statusErr}
+		return answer, &retryableError{err: statusErr}
 	case resp.StatusCode >= 500:
-		return &retryableError{err: statusErr}
+		return answer, &retryableError{err: statusErr}
 	default:
 		// 4xx (except 429) — not retryable
-		return statusErr
+		return answer, statusErr
 	}
 }
 
@@ -390,7 +453,7 @@ func (w *HTTPWriter) Shutdown(_ context.Context) error {
 
 // Health checks audit service availability via the liveness probe.
 // Results are cached for 30 seconds to avoid excessive probing.
-// Cache is invalidated on WriteBatch errors.
+// Cache is invalidated when the request for a batch fails, after WriteBatch's retries.
 // The mutex is NOT held during the HTTP call to avoid blocking WriteBatch.
 func (w *HTTPWriter) Health(ctx context.Context) error {
 	const healthCacheTTL = 30 * time.Second
