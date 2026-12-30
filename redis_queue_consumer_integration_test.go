@@ -325,10 +325,16 @@ func TestRedisQueueConsumer_Integration_ReadAndRemoveScripts(t *testing.T) {
 	assert.Equal(t, []interface{}{int64(0), int64(2)}, run(removeScript, 3, "a", "gone", "c", "d"), "d is not among the three oldest")
 	assert.Equal(t, []string{"b", "a", "large", "d"}, k.oldestFirst(t, k.queue), "one entry for each value, the oldest")
 
-	assert.Empty(t, run(removeOversizedScript, 2, 4), "large is not among the two oldest")
-	assert.Empty(t, run(removeOversizedScript, 9, 5), "an entry of exactly the limit is not over it")
-	require.NoError(t, k.raw.LPush(ctx, k.queue, "larger", "huge!").Err())
-	assert.Equal(t, []interface{}{int64(5), int64(6), int64(5)}, run(removeOversizedScript, 9, 4), "also two in a row")
+	removeOversized := func(depth, maxSize int) int {
+		size, err := k.raw.Eval(ctx, removeOversizedScript, []string{k.queue}, depth, maxSize).Int()
+		require.NoError(t, err)
+		return size
+	}
+	assert.Zero(t, removeOversized(2, 4), "large is not among the two oldest")
+	assert.Zero(t, removeOversized(9, 5), "an entry of exactly the limit is not over it")
+	require.NoError(t, k.raw.LPush(ctx, k.queue, "larger").Err())
+	assert.Equal(t, 5, removeOversized(9, 4), "one at a time, the oldest first")
+	assert.Equal(t, 6, removeOversized(9, 4))
 	assert.Equal(t, []string{"b", "a", "d"}, k.oldestFirst(t, k.queue))
 }
 
@@ -337,9 +343,12 @@ func TestRedisQueueConsumer_Integration_ReadAndRemoveScripts(t *testing.T) {
 func TestRedisQueueConsumer_Integration_DeadLetterScript(t *testing.T) {
 	ctx := context.Background()
 	// limited is a client of a Redis user who may not run one of the script's commands.
-	limited := func(t *testing.T, k sharedKeyRedis, denied string) *redis.Client {
-		user := "no-" + denied + "-" + uuid.New().String()[:8]
-		require.NoError(t, k.raw.Do(ctx, "ACL", "SETUSER", user, "on", "nopass", "~*", "+@all", "-"+denied).Err())
+	limited := func(t *testing.T, k sharedKeyRedis, denied ...string) *redis.Client {
+		user := "limited-" + uuid.New().String()[:8]
+		require.NoError(t, k.raw.Do(ctx, "ACL", "SETUSER", user, "on", "nopass", "~*", "+@all").Err())
+		for _, command := range denied {
+			require.NoError(t, k.raw.Do(ctx, "ACL", "SETUSER", user, "-"+command).Err())
+		}
 		client := redis.NewClient(&redis.Options{Addr: sharedRedisAddr, Username: user, Password: "any"})
 		t.Cleanup(func() { _ = client.Close(); k.raw.Do(ctx, "ACL", "DELUSER", user) })
 		return client
@@ -394,6 +403,27 @@ func TestRedisQueueConsumer_Integration_DeadLetterScript(t *testing.T) {
 		require.Error(t, limited(t, k, "expire").Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Err())
 		assert.Equal(t, []string{"older"}, k.oldestFirst(t, k.dead))
 		assert.Equal(t, []string{"bad"}, k.oldestFirst(t, k.queue), "the entry stays")
+	})
+
+	t.Run("expire and lrem fail: nothing is stored without an expiry", func(t *testing.T) {
+		k := newSharedKeyRedis(t, 0)
+		require.NoError(t, k.raw.LPush(ctx, k.queue, "bad").Err())
+		require.Error(t, limited(t, k, "expire", "lrem").Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Err())
+		assert.Empty(t, k.oldestFirst(t, k.dead))
+	})
+
+	t.Run("found in a long dead-letter list", func(t *testing.T) {
+		k := newSharedKeyRedis(t, 0)
+		newer := make([]interface{}, 50_000)
+		for i := range newer {
+			newer[i] = i
+		}
+		require.NoError(t, k.raw.LPush(ctx, k.queue, "bad").Err())
+		require.NoError(t, k.raw.LPush(ctx, k.dead, "bad").Err())
+		require.NoError(t, k.raw.LPush(ctx, k.dead, newer...).Err())
+		require.NoError(t, k.raw.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Err())
+		assert.Equal(t, int64(50_001), k.raw.LLen(ctx, k.dead).Val(), "not added twice")
+		assert.Zero(t, k.raw.LLen(ctx, k.queue).Val())
 	})
 
 	t.Run("the oldest entry, and not beyond the depth", func(t *testing.T) {

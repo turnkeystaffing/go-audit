@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"runtime/debug"
 	"sync/atomic"
 	"time"
@@ -32,14 +33,19 @@ const (
 	maxBatchBytes  = 4 << 20
 )
 
-// queueCommandTimeout bounds each read of the queue, and together all the commands that take the
-// entries of one batch off it.
+// queueCommandTimeout is the deadline of each read of the queue, and of all the commands together that
+// take the entries of one batch off it. A client without ContextTimeoutEnabled (the default) still
+// waits for a command that has started until its own read timeout.
 const queueCommandTimeout = 5 * time.Second
 
 // retryInterval is how long entries that couldn't leave the queue wait before the consumer starts
 // again from the oldest entry. With the batch that may run in between, they are tried at least every
 // 30 seconds.
 const retryInterval = 10 * time.Second
+
+// maxStuck is how many entries that couldn't leave the queue the consumer remembers: about 10 MB. A
+// queue has at most 10,000 entries by default (RedisQueueWriterConfig.MaxQueueSize).
+const maxStuck = 100_000
 
 // readOldestScript returns the oldest entries of the queue KEYS[1], oldest first, and leaves them in
 // it. ARGV: how many of the oldest to skip, how many to return, how many bytes they may have
@@ -74,33 +80,37 @@ for i = 2, #ARGV do
 end
 return removed`
 
-// removeOversizedScript removes the entries over the size limit ARGV[2] from the queue KEYS[1], down
-// to the depth ARGV[1]. It returns the size of each: when other entries have left, it can also find
-// one that wasn't read yet.
-const removeOversizedScript = `local sizes, i = {}, 1
-for _ = 1, tonumber(ARGV[1]) do
+// removeOversizedScript removes the oldest entry over the size limit ARGV[2] from the queue KEYS[1],
+// searching down to the depth ARGV[1]. It returns the size of the entry, or 0 without one. A batch has
+// at most one: with more removed, a lost answer could hide one that wasn't read yet.
+const removeOversizedScript = `for i = 1, tonumber(ARGV[1]) do
   local entry = redis.call('LINDEX', KEYS[1], -i)
   if not entry then break end
   if #entry > tonumber(ARGV[2]) then
     redis.call('LREM', KEYS[1], -1, entry)
-    sizes[#sizes + 1] = #entry
-  else
-    i = i + 1
+    return #entry
   end
 end
-return sizes`
+return 0`
 
 // deadLetterScript moves the entry ARGV[2] from the queue KEYS[1] to the dead-letter list KEYS[2]
 // and gives that list the TTL of ARGV[3] seconds (0 = leave it as it is). ARGV[1] is the depth. It
 // returns 1, or 0 when the entry is no longer in the queue. Redis doesn't undo a script that fails
 // halfway, so the entry leaves the queue last: a failure never loses it, and one that is already in
-// the dead-letter list isn't added again and doesn't renew the TTL. When EXPIRE fails (a Redis user
-// who may not run it), the script takes the entry back out of the dead-letter list itself.
+// the dead-letter list isn't added again and doesn't renew the TTL. That list is searched down to its
+// newest 100,000 entries: far more than can be added while one waits for the next try, and limited
+// because Redis does nothing else meanwhile.
+//
+// A Redis user who may not run EXPIRE stores nothing there that would stay forever: for a new list,
+// EXPIRE runs once before anything is in it, when it does nothing else than fail; from a list that has
+// entries, and so its TTL, the script takes the entry out again.
 const deadLetterScript = `if not redis.call('LPOS', KEYS[1], ARGV[2], 'RANK', -1, 'MAXLEN', ARGV[1]) then return 0 end
-if not redis.call('LPOS', KEYS[2], ARGV[2]) then
+if not redis.call('LPOS', KEYS[2], ARGV[2], 'MAXLEN', 100000) then
+  local ttl = tonumber(ARGV[3])
+  if ttl > 0 and not redis.call('LINDEX', KEYS[2], 0) then redis.call('EXPIRE', KEYS[2], ttl) end
   redis.call('LPUSH', KEYS[2], ARGV[2])
-  if tonumber(ARGV[3]) > 0 then
-    local set = redis.pcall('EXPIRE', KEYS[2], ARGV[3])
+  if ttl > 0 then
+    local set = redis.pcall('EXPIRE', KEYS[2], ttl)
     if type(set) == 'table' and set.err then
       redis.call('LREM', KEYS[2], 1, ARGV[2])
       return set
@@ -266,7 +276,7 @@ func (c *RedisQueueConsumer) Start(ctx context.Context) error {
 // runLoop is the background goroutine that stores the queue's events, batch by batch. Entries that
 // can't be removed or moved stay at the old end of the queue: the loop goes on behind them, and starts
 // again from the oldest every retryInterval. After a failed read or store it waits instead: the next
-// batch would fail too.
+// batch would fail too. Only the entries behind it that were handled before still get their try.
 func (c *RedisQueueConsumer) runLoop(ctx context.Context) {
 	defer close(c.doneCh)
 	defer func() {
@@ -289,14 +299,19 @@ func (c *RedisQueueConsumer) runLoop(ctx context.Context) {
 		default:
 		}
 
-		if walk.progress && walk.untilRetry() <= 0 {
+		if walk.progress && walk.storeErr == nil && walk.untilRetry() <= 0 {
 			c.startAgain(walk)
 		}
 		err := c.drainBatch(ctx, walk)
 		if ctx.Err() != nil {
 			continue // ends the loop
 		}
-		if walk.progress {
+		if walk.storeErr != nil {
+			if err == nil && walk.toFind > 0 {
+				continue
+			}
+			err = errors.Join(walk.storeErr, err)
+		} else if walk.progress {
 			consecutiveErrors = 0
 		}
 		var delay time.Duration
@@ -304,7 +319,7 @@ func (c *RedisQueueConsumer) runLoop(ctx context.Context) {
 		case err != nil:
 			consecutiveErrors++
 			delay = calcBackoff(time.Second, 30*time.Second, consecutiveErrors-1)
-			if walk.depth > 0 || len(walk.stuck) > 0 {
+			if walk.anyStuck {
 				delay = min(delay, retryInterval)
 			}
 			c.log.Error("redis queue consumer: batch failed, its events stay in the queue, backing off",
@@ -346,10 +361,16 @@ type fingerprint [sha256.Size]byte
 
 // queueEntry is an entry read from the queue that can leave it.
 type queueEntry struct {
-	raw    string // empty when it is over the size limit
-	reason string // why it can't be stored; empty when it is stored
-	id     string // the event ID of one for the dead-letter list
-	again  bool   // it was handled before, but couldn't leave the queue
+	raw       string
+	key       fingerprint
+	oversized bool   // over the size limit: raw and key are not known
+	reason    string // why it can't be stored; empty when it is stored
+	id        string // the event ID of one for the dead-letter list
+	again     bool   // it was handled before, but couldn't leave the queue
+}
+
+func newQueueEntry(raw string) queueEntry {
+	return queueEntry{raw: raw, key: sha256.Sum256([]byte(raw))}
 }
 
 // stuckEntry is what the consumer remembers of an entry that couldn't leave the queue.
@@ -364,15 +385,23 @@ type stuckEntry struct {
 // is found by the next walk. What was handled before is known by its fingerprint, so it is not stored
 // again; an entry that was forgotten is, and the store keeps it once.
 type queueWalk struct {
-	stuck                 map[fingerprint]stuckEntry // stored, refused or unreadable, but still in the queue
-	number                int                        // of this walk
-	depth                 int                        // entries behind it that stayed in the queue
-	stuckSince            time.Time                  // when the first of them stayed
-	atEnd                 bool                       // the last read found nothing more
-	progress              bool                       // it has reached the end or stored new events: without that it doesn't start again
-	failedAgain           int                        // entries that couldn't leave the queue again
-	failure               error                      // the last reason
-	readLimit, storeLimit int                        // how many entries to read, and new events to store, at once
+	stuck    map[fingerprint]stuckEntry // stored, refused or unreadable, but still in the queue
+	number   int                        // of this walk
+	toFind   int                        // how many of stuck it hasn't found yet
+	anyStuck bool                       // this walk or the last one had entries that couldn't leave the queue
+
+	depth      int       // entries behind it that stayed in the queue
+	stuckSince time.Time // when the first of them stayed
+	atEnd      bool      // the last read found nothing more
+	progress   bool      // it has reached the end or stored new events: without that it doesn't start again
+	storeErr   error     // the store failed: this walk stores nothing more
+
+	failedAgain int   // entries that couldn't leave the queue again
+	failure     error // the last reason
+
+	readLimit  int // how many entries to read at once
+	slowDepth  int // where the last read failed: up to there readLimit doesn't grow
+	storeLimit int // how many new events to store at once
 }
 
 func newQueueWalk() *queueWalk {
@@ -381,61 +410,80 @@ func newQueueWalk() *queueWalk {
 
 func (w *queueWalk) startAgain() {
 	w.number++
-	w.depth, w.atEnd, w.progress, w.failedAgain, w.failure = 0, false, false, 0, nil
+	w.toFind = len(w.stuck)
+	w.anyStuck = w.toFind > 0
+	w.depth, w.atEnd, w.progress, w.storeErr = 0, false, false, nil
+	w.failedAgain, w.failure = 0, nil
 }
 
 // reachEnd forgets the entries that this walk didn't find: they have left the queue.
 func (w *queueWalk) reachEnd() {
-	w.atEnd, w.progress = true, true
+	w.atEnd, w.progress, w.slowDepth = true, true, 0
+	w.forgetNotFound()
+}
+
+func (w *queueWalk) forgetNotFound() {
 	for key, entry := range w.stuck {
 		if entry.walk != w.number {
 			delete(w.stuck, key)
 		}
 	}
+	w.toFind = 0
 }
 
 // untilRetry returns the time until the entries that stayed in the queue are to be tried again.
 func (w *queueWalk) untilRetry() time.Duration {
 	if w.depth == 0 {
-		return retryInterval // there are none
+		return math.MaxInt64 // there are none
 	}
 	return time.Until(w.stuckSince.Add(retryInterval))
 }
 
-// stay records that an entry couldn't leave the queue.
-func (w *queueWalk) stay(entry queueEntry, err error) {
+// goBehind makes the walk go on behind n entries that stay in the queue.
+func (w *queueWalk) goBehind(n int) {
 	if w.depth == 0 {
 		w.stuckSince = time.Now()
 	}
-	w.depth++
-	if entry.raw != "" {
-		w.stuck[sha256.Sum256([]byte(entry.raw))] = stuckEntry{reason: entry.reason, id: entry.id, walk: w.number}
-	}
+	w.depth += n
+}
+
+// stay records that an entry couldn't leave the queue.
+func (w *queueWalk) stay(entry queueEntry, err error) {
+	w.goBehind(1)
+	w.anyStuck = true
 	if entry.again {
 		w.failedAgain++
 		w.failure = err
 	}
+	if entry.oversized {
+		return
+	}
+	if len(w.stuck) >= maxStuck {
+		w.forgetNotFound()
+	}
+	if len(w.stuck) < maxStuck {
+		w.stuck[entry.key] = stuckEntry{reason: entry.reason, id: entry.id, walk: w.number}
+	}
 }
 
 // left records that an entry is no longer in the queue.
-func (w *queueWalk) left(entry queueEntry) {
-	if len(w.stuck) > 0 {
-		delete(w.stuck, sha256.Sum256([]byte(entry.raw)))
-	}
-}
+func (w *queueWalk) left(entry queueEntry) { delete(w.stuck, entry.key) }
 
 // read turns an answer of readOldest into an entry, and returns its event if that has to be stored.
 func (w *queueWalk) read(reply interface{}) (queueEntry, *AuditEvent) {
 	raw, ok := reply.(string)
 	if !ok {
-		return queueEntry{}, nil // over the size limit
+		return queueEntry{oversized: true}, nil
 	}
-	entry := queueEntry{raw: raw}
-	if len(w.stuck) > 0 {
-		if known, ok := w.stuck[sha256.Sum256([]byte(raw))]; ok {
-			entry.reason, entry.id, entry.again = known.reason, known.id, true
-			return entry, nil
+	entry := newQueueEntry(raw)
+	if known, ok := w.stuck[entry.key]; ok {
+		if known.walk != w.number {
+			known.walk = w.number
+			w.stuck[entry.key] = known
+			w.toFind--
 		}
+		entry.reason, entry.id, entry.again = known.reason, known.id, true
+		return entry, nil
 	}
 	var event FinalAuditEvent
 	if err := json.Unmarshal([]byte(raw), &event); err != nil {
@@ -460,15 +508,17 @@ func fewer(limit int) int { return max(1, limit/2) }
 func more(limit int) int { return min(maxBatchEvents, limit+1+limit/4) }
 
 // drainBatch reads the next batch of the walk, stores its new events, and takes off the queue
-// everything that is stored, refused or unreadable. After an error from the store its new events have
-// stayed in the queue, and the walk has to start again.
+// everything that is stored, refused or unreadable. When the store fails, or has failed in this walk,
+// the new events stay in the queue. It returns the error of the read.
 func (c *RedisQueueConsumer) drainBatch(ctx context.Context, walk *queueWalk) error {
 	replies, err := c.readOldest(ctx, walk.depth, walk.readLimit)
 	if err != nil {
-		walk.readLimit = fewer(walk.readLimit)
+		walk.readLimit, walk.slowDepth = fewer(walk.readLimit), walk.depth
 		return err
 	}
-	walk.readLimit = more(walk.readLimit)
+	if walk.depth >= walk.slowDepth {
+		walk.readLimit, walk.slowDepth = more(walk.readLimit), 0
+	}
 	if len(replies) == 0 {
 		walk.reachEnd()
 		return nil
@@ -486,29 +536,37 @@ func (c *RedisQueueConsumer) drainBatch(ctx context.Context, walk *queueWalk) er
 			others = append(others, entry)
 			continue
 		}
-		if len(events) == walk.storeLimit {
+		if walk.storeErr == nil && len(events) == walk.storeLimit {
 			break // the rest is read again
 		}
 		events, stored = append(events, event), append(stored, entry)
 	}
 	depth := walk.depth + len(stored) + len(others)
 
-	if len(events) > 0 {
-		var refused []int
-		refused, err = c.store.Store(ctx, events)
-		if err != nil {
-			walk.storeLimit = fewer(walk.storeLimit)
-			refused, stored = nil, nil
-		} else {
-			walk.storeLimit = more(walk.storeLimit)
-			walk.progress = true
-		}
-		for _, i := range refused {
-			stored[i].reason, stored[i].id = "refused by the store", events[i].ID.String()
-		}
+	if len(events) > 0 && !c.storeEvents(ctx, walk, events, stored) {
+		walk.goBehind(len(stored))
+		stored = nil
 	}
 	c.takeOff(ctx, walk, append(stored, others...), depth)
-	return err
+	return nil
+}
+
+// storeEvents stores the events and marks the entries of those that can never be stored. It returns
+// false when they aren't stored.
+func (c *RedisQueueConsumer) storeEvents(ctx context.Context, walk *queueWalk, events []*AuditEvent, entries []queueEntry) bool {
+	if walk.storeErr != nil {
+		return false
+	}
+	refused, err := c.store.Store(ctx, events)
+	if err != nil {
+		walk.storeErr, walk.storeLimit = err, fewer(walk.storeLimit)
+		return false
+	}
+	walk.progress, walk.storeLimit = true, more(walk.storeLimit)
+	for _, i := range refused {
+		entries[i].reason, entries[i].id = "refused by the store", events[i].ID.String()
+	}
+	return true
 }
 
 // readOldest returns the oldest entries behind the skipped ones, oldest first, and leaves them in
@@ -532,19 +590,18 @@ func (c *RedisQueueConsumer) takeOff(ctx context.Context, walk *queueWalk, entri
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queueCommandTimeout)
 	defer cancel()
 
-	var remove, oversized, dead []queueEntry
+	var remove, dead []queueEntry
 	for _, entry := range entries {
 		switch {
+		case entry.oversized: // at most one: it ends the batch
+			c.removeOversized(ctx, walk, entry, depth)
 		case entry.id != "":
 			dead = append(dead, entry)
-		case entry.raw == "":
-			oversized = append(oversized, entry)
 		default:
 			remove = append(remove, entry)
 		}
 	}
 	c.removeEntries(ctx, walk, remove, depth)
-	c.removeOversized(ctx, walk, oversized, depth)
 	c.moveToDeadLetters(ctx, walk, dead, depth)
 }
 
@@ -579,31 +636,29 @@ func (c *RedisQueueConsumer) removeEntries(ctx context.Context, walk *queueWalk,
 		}
 		return
 	}
-	for _, entry := range entries {
-		walk.left(entry)
+	removed := map[int64]bool{}
+	indexes, _ := reply.([]interface{})
+	for _, index := range indexes {
+		i, _ := index.(int64)
+		removed[i] = true
 	}
-	for _, i := range integers(reply) {
-		if entry := entries[i]; entry.reason != "" {
-			c.logUnreadableRemoved(entry.reason, len(entry.raw))
+	for i, entry := range entries {
+		walk.left(entry)
+		if entry.reason != "" {
+			c.logUnreadableLeft(removed[int64(i)], entry.reason, len(entry.raw))
 		}
 	}
 }
 
-func (c *RedisQueueConsumer) removeOversized(ctx context.Context, walk *queueWalk, entries []queueEntry, depth int) {
-	if len(entries) == 0 {
-		return
-	}
+func (c *RedisQueueConsumer) removeOversized(ctx context.Context, walk *queueWalk, entry queueEntry, depth int) {
 	reply, err := c.redisClient.Eval(ctx, removeOversizedScript, []string{c.queueKey}, depth, maxQueuedEventSize)
 	if err != nil {
-		for _, entry := range entries {
-			walk.stay(entry, err)
-		}
-		c.logUnreadableStay(len(entries), err)
+		walk.stay(entry, err)
+		c.logUnreadableStay(1, err)
 		return
 	}
-	for _, size := range integers(reply) {
-		c.logUnreadableRemoved(fmt.Sprintf("over the size limit of %d bytes", maxQueuedEventSize), size)
-	}
+	size, _ := reply.(int64)
+	c.logUnreadableLeft(size > 0, fmt.Sprintf("over the size limit of %d bytes", maxQueuedEventSize), int(size))
 }
 
 func (c *RedisQueueConsumer) moveToDeadLetters(ctx context.Context, walk *queueWalk, entries []queueEntry, depth int) {
@@ -621,8 +676,8 @@ func (c *RedisQueueConsumer) moveToDeadLetters(ctx context.Context, walk *queueW
 				c.log.Error("redis queue consumer: event could not be moved to dead-letter list, it stays in the queue", append(attrs, "error", err)...)
 			}
 			continue
-		case moved == int64(0):
-			c.log.Info("redis queue consumer: refused event had already left the queue", attrs...)
+		case moved == int64(0): // by another consumer, or by this one, but the answer was lost
+			c.log.Error("redis queue consumer: refused event had already left the queue", attrs...)
 		default:
 			c.log.Error("redis queue consumer: event moved to dead-letter list", attrs...)
 		}
@@ -630,19 +685,14 @@ func (c *RedisQueueConsumer) moveToDeadLetters(ctx context.Context, walk *queueW
 	}
 }
 
-// integers returns the integers of a script's answer. The noop client answers nil.
-func integers(reply interface{}) []int {
-	values, _ := reply.([]interface{})
-	ints := make([]int, 0, len(values))
-	for _, value := range values {
-		n, _ := value.(int64)
-		ints = append(ints, int(n))
+// logUnreadableLeft logs an unreadable entry that this command removed, or that had left before:
+// another consumer removed it, or this one did, but the answer was lost.
+func (c *RedisQueueConsumer) logUnreadableLeft(removed bool, reason string, size int) {
+	msg := "redis queue consumer: unreadable entry removed"
+	if !removed {
+		msg = "redis queue consumer: unreadable entry had already left the queue"
 	}
-	return ints
-}
-
-func (c *RedisQueueConsumer) logUnreadableRemoved(reason string, size int) {
-	c.log.Error("redis queue consumer: unreadable entry removed", "reason", reason, "raw_length", size)
+	c.log.Error(msg, "reason", reason, "raw_length", size)
 }
 
 func (c *RedisQueueConsumer) logUnreadableStay(entries int, err error) {
@@ -680,7 +730,8 @@ func invalidServiceReason(metadata map[string]interface{}) string {
 }
 
 // Shutdown stops the consumer goroutine and waits for it to exit. Idempotent. A batch that is being
-// stored is finished first: that can take the store's time plus twice queueCommandTimeout.
+// stored is finished first: that can take the store's time plus twice queueCommandTimeout, and longer
+// with a client that doesn't end a command at its deadline (see queueCommandTimeout).
 func (c *RedisQueueConsumer) Shutdown(ctx context.Context) error {
 	if !c.running.CompareAndSwap(true, false) {
 		return nil

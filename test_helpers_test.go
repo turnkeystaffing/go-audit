@@ -138,7 +138,11 @@ type listRedis struct {
 	ttls  map[string]time.Duration
 	errs  map[string]error         // by script: its Eval fails and changes nothing
 	bad   string                   // an Eval that is sent an entry with this text fails and changes nothing
-	hangs bool                     // Redis doesn't answer: every Eval waits until its context ends
+	hangs map[string]bool          // by script, "" for all: Redis doesn't answer, so an Eval waits until its context ends
+	delay time.Duration            // how long each Eval takes
+	reads int                      // when set, a read that would return more entries isn't answered in time
+	last  time.Time                // when the last Eval started
+	gap   time.Duration            // the longest time between two
 	lost  map[string]error         // by script: its Eval does its work and then fails
 	evals map[string]int           // by script
 	limit map[string]time.Duration // by script: time its last Eval had left (-1 = no deadline)
@@ -153,6 +157,7 @@ func newListRedis() *listRedis {
 		lost:            map[string]error{},
 		limit:           map[string]time.Duration{},
 		evals:           map[string]int{},
+		hangs:           map[string]bool{},
 	}
 }
 
@@ -203,11 +208,18 @@ func (c *listRedis) loseAnswer(script string, err error) {
 	c.lost[script] = err
 }
 
-// hang makes Redis stop answering, or answer again.
-func (c *listRedis) hang(hangs bool) {
+// hang makes Redis stop answering a script, or all of them (""), or answer again.
+func (c *listRedis) hang(script string, hangs bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.hangs = hangs
+	c.hangs[script] = hangs
+}
+
+// longestGap returns the longest time between the starts of two Evals, or since the last one.
+func (c *listRedis) longestGap() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return max(c.gap, time.Since(c.last))
 }
 
 func (c *listRedis) evalCount(script string) int {
@@ -242,16 +254,29 @@ func (c *listRedis) Eval(ctx context.Context, script string, keys []string, args
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.last.IsZero() {
+		c.gap = max(c.gap, time.Since(c.last))
+	}
+	c.last = time.Now()
 	c.evals[script]++
 	c.limit[script] = -1
 	if deadline, ok := ctx.Deadline(); ok {
 		c.limit[script] = time.Until(deadline)
 	}
-	if c.hangs {
+	wait := c.delay
+	if c.hangs[""] || c.hangs[script] || script == readOldestScript && c.reads > 0 && min(args[1].(int), len(c.lists[keys[0]])-args[0].(int)) > c.reads {
+		wait = time.Hour
+	}
+	if wait > 0 {
 		c.mu.Unlock() // others may go on
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+		}
 		c.mu.Lock()
-		return nil, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	if err := c.errs[script]; err != nil {
 		return nil, err
@@ -297,15 +322,15 @@ func (c *listRedis) run(script string, keys []string, args []interface{}) (inter
 		}
 		return removed, nil
 	case removeOversizedScript:
-		depth, maxSize, sizes := args[0].(int), args[1].(int), []interface{}{}
+		depth, maxSize := args[0].(int), args[1].(int)
 		oldest := max(0, len(c.lists[queue])-depth)
 		for i := len(c.lists[queue]) - 1; i >= oldest; i-- {
 			if size := len(c.lists[queue][i]); size > maxSize {
 				c.lists[queue] = slices.Delete(c.lists[queue], i, i+1)
-				sizes = append(sizes, int64(size))
+				return int64(size), nil
 			}
 		}
-		return sizes, nil
+		return int64(0), nil
 	case deadLetterScript:
 		depth, value, ttl := args[0].(int), args[1].(string), args[2].(int64)
 		if c.find(queue, value, depth) < 0 {
