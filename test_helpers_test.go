@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -136,10 +137,11 @@ type listRedis struct {
 	lists map[string][]string // newest first, as LPUSH leaves them
 	ttls  map[string]time.Duration
 	errs  map[string]error         // by script: its Eval fails and changes nothing
+	bad   string                   // an Eval that is sent an entry with this text fails and changes nothing
+	hangs bool                     // Redis doesn't answer: every Eval waits until its context ends
 	lost  map[string]error         // by script: its Eval does its work and then fails
 	evals map[string]int           // by script
 	limit map[string]time.Duration // by script: time its last Eval had left (-1 = no deadline)
-	most  map[string]int           // by script: the most bytes of entries one Eval was sent
 }
 
 func newListRedis() *listRedis {
@@ -150,7 +152,6 @@ func newListRedis() *listRedis {
 		errs:            map[string]error{},
 		lost:            map[string]error{},
 		limit:           map[string]time.Duration{},
-		most:            map[string]int{},
 		evals:           map[string]int{},
 	}
 }
@@ -202,11 +203,11 @@ func (c *listRedis) loseAnswer(script string, err error) {
 	c.lost[script] = err
 }
 
-// mostSent returns the most bytes of entries one Eval of a script was sent.
-func (c *listRedis) mostSent(script string) int {
+// hang makes Redis stop answering, or answer again.
+func (c *listRedis) hang(hangs bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.most[script]
+	c.hangs = hangs
 }
 
 func (c *listRedis) evalCount(script string) int {
@@ -246,14 +247,19 @@ func (c *listRedis) Eval(ctx context.Context, script string, keys []string, args
 	if deadline, ok := ctx.Deadline(); ok {
 		c.limit[script] = time.Until(deadline)
 	}
-	size := 0
-	for _, arg := range args {
-		entry, _ := arg.(string)
-		size += len(entry)
+	if c.hangs {
+		c.mu.Unlock() // others may go on
+		<-ctx.Done()
+		c.mu.Lock()
+		return nil, ctx.Err()
 	}
-	c.most[script] = max(c.most[script], size)
 	if err := c.errs[script]; err != nil {
 		return nil, err
+	}
+	for _, arg := range args {
+		if entry, _ := arg.(string); c.bad != "" && strings.Contains(entry, c.bad) {
+			return nil, errRedis
+		}
 	}
 	reply, err := c.run(script, keys, args)
 	if lost := c.lost[script]; lost != nil {
@@ -282,19 +288,24 @@ func (c *listRedis) run(script string, keys []string, args []interface{}) (inter
 		}
 		return entries, nil
 	case removeScript:
-		var removed int64
-		for _, value := range args[1:] {
+		removed := []interface{}{}
+		for i, value := range args[1:] {
 			if c.find(queue, value.(string), args[0].(int)) >= 0 {
-				removed += c.removeOldest(queue, value.(string))
+				c.removeOldest(queue, value.(string))
+				removed = append(removed, int64(i))
 			}
 		}
 		return removed, nil
 	case removeOversizedScript:
-		before := len(c.lists[queue])
-		depth, maxSize := args[0].(int), args[1].(int)
-		c.lists[queue] = slices.Concat(c.lists[queue][:max(0, before-depth)],
-			slices.DeleteFunc(slices.Clone(c.lists[queue][max(0, before-depth):]), func(e string) bool { return len(e) > maxSize }))
-		return int64(before - len(c.lists[queue])), nil
+		depth, maxSize, sizes := args[0].(int), args[1].(int), []interface{}{}
+		oldest := max(0, len(c.lists[queue])-depth)
+		for i := len(c.lists[queue]) - 1; i >= oldest; i-- {
+			if size := len(c.lists[queue][i]); size > maxSize {
+				c.lists[queue] = slices.Delete(c.lists[queue], i, i+1)
+				sizes = append(sizes, int64(size))
+			}
+		}
+		return sizes, nil
 	case deadLetterScript:
 		depth, value, ttl := args[0].(int), args[1].(string), args[2].(int64)
 		if c.find(queue, value, depth) < 0 {

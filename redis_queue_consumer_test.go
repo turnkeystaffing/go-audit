@@ -117,8 +117,7 @@ func bufTestLogger(buf *syncBuffer) *slog.Logger {
 // drainBatch reads and handles one batch, from the oldest entry on.
 func drainBatch(t *testing.T, c *RedisQueueConsumer) {
 	t.Helper()
-	_, _, err := c.drainBatch(context.Background(), 0, maxBatchEvents)
-	require.NoError(t, err)
+	require.NoError(t, c.drainBatch(context.Background(), newQueueWalk()))
 }
 
 func defaultTestConfig() RedisQueueConsumerConfig {
@@ -931,6 +930,7 @@ func TestRedisQueueConsumer_RemoveFails_UnreadableEntryStays(t *testing.T) {
 		time.Sleep(time.Second)
 		assert.Equal(t, []string{"valid"}, store.actions())
 		assert.NotContains(t, logs.String(), "unreadable entry removed")
+		assert.Contains(t, logs.String(), `level=ERROR msg="redis queue consumer: unreadable entries could not be removed from the queue" entries=1 error="redis: connection refused"`)
 
 		client.failScript(removeScript, nil)
 		time.Sleep(30 * time.Second)
@@ -1047,8 +1047,9 @@ func TestRedisQueueConsumer_RemoveAnswerLost_StartsAgainFromTheOldest(t *testing
 	})
 }
 
-// Entries that can't leave the queue take limited memory: with too many of them the consumer waits.
-func TestRedisQueueConsumer_TooMuchLeft_Waits(t *testing.T) {
+// AC-3 and AC-6: however large the events that can't leave the queue are together, the ones behind
+// them are stored.
+func TestRedisQueueConsumer_ManyLargeEntriesStuck_EventsBehindStored(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, store := newListRedis(), &fakeStore{}
 		for range 100 {
@@ -1056,15 +1057,186 @@ func TestRedisQueueConsumer_TooMuchLeft_Waits(t *testing.T) {
 		}
 		client.failScript(removeScript, errRedis)
 		startConsumer(t, client, store, nil)
-		time.Sleep(time.Minute)
-		assert.InDelta(t, 64, len(store.getEvents()), 4)
-		assert.LessOrEqual(t, client.mostSent(removeScript), 4<<20, "a retry is sent in parts too")
+		time.Sleep(time.Second)
+		assert.Len(t, store.getEvents(), 100)
 
 		client.failScript(removeScript, nil)
-		time.Sleep(15 * time.Second)
-		assert.Len(t, store.getEvents(), 100)
+		time.Sleep(30 * time.Second)
 		assert.Empty(t, client.GetListData("test:queue"))
 	})
+}
+
+// AC-6: another instance removes some of the entries that can't be removed here. The events behind
+// them are stored all the same, also those that moved up to the place of a removed one.
+func TestRedisQueueConsumer_OthersRemoveStuckEntries_NoEventPassedOver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, store := newListRedis(), &fakeStore{}
+		for range 100 {
+			pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
+		}
+		client.failScript(removeScript, errRedis)
+		startConsumer(t, client, store, nil)
+		time.Sleep(time.Second)
+		require.Len(t, store.getEvents(), 100)
+
+		client.mu.Lock()
+		client.lists["test:queue"] = client.lists["test:queue"][:40] // the 60 oldest are gone
+		client.mu.Unlock()
+		for range 60 {
+			pushEvent(t, client, "test:queue", &AuditEvent{Action: "b"})
+		}
+		time.Sleep(30 * time.Second)
+		assert.Len(t, store.getEvents(), 160, "removing still fails")
+		assert.Equal(t, 2, store.callCount(), "the ones that are stored aren't sent to the store again")
+	})
+}
+
+// AC-6: stored events leave the queue also while the database is down and new events wait for it.
+func TestRedisQueueConsumer_StoreFailsLater_StuckEntriesStillLeave(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, store := newListRedis(), &fakeStore{}
+		for range 150 {
+			pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
+		}
+		client.failScript(removeScript, errRedis)
+		startConsumer(t, client, store, nil)
+		time.Sleep(time.Second)
+		require.Len(t, store.getEvents(), 150)
+
+		store.setErr(errRedis)
+		pushEvent(t, client, "test:queue", &AuditEvent{Action: "new"})
+		time.Sleep(3 * time.Minute) // the longest backoff
+		client.failScript(removeScript, nil)
+		time.Sleep(30 * time.Second)
+		assert.Len(t, client.GetListData("test:queue"), 1, "only the new event")
+
+		store.setErr(nil)
+		time.Sleep(31 * time.Second)
+		assert.Len(t, store.getEvents(), 151)
+		assert.Empty(t, client.GetListData("test:queue"))
+	})
+}
+
+// AC-6: a Redis that doesn't answer is tried at least every 30 seconds, and everything leaves the
+// queue once it answers.
+func TestRedisQueueConsumer_RedisHangs_TriedEvery30Seconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, store := newListRedis(), &fakeStore{}
+		for range 250 {
+			pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
+		}
+		client.failScript(removeScript, errRedis)
+		startConsumer(t, client, store, nil)
+		time.Sleep(time.Second)
+		client.hang(true)
+		for range 10 {
+			before := client.evalCount(readOldestScript) + client.evalCount(removeScript)
+			time.Sleep(30 * time.Second)
+			assert.Greater(t, client.evalCount(readOldestScript)+client.evalCount(removeScript), before)
+		}
+
+		client.hang(false)
+		client.failScript(removeScript, nil)
+		time.Sleep(30 * time.Second)
+		assert.Empty(t, client.GetListData("test:queue"))
+		assert.Len(t, store.getEvents(), 250)
+		assert.Equal(t, 3, store.callCount(), "each stored once")
+	})
+}
+
+// The consumer forgets an entry that has left the queue, whoever removed it.
+func TestRedisQueueConsumer_ForgetsEntriesThatLeft(t *testing.T) {
+	client := newListRedis()
+	for range 150 {
+		pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
+	}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, &fakeStore{}, bufTestLogger(nil))
+	walk := newQueueWalk()
+	toTheEnd := func() {
+		walk.startAgain()
+		for !walk.atEnd {
+			require.NoError(t, consumer.drainBatch(context.Background(), walk))
+		}
+	}
+	client.failScript(removeScript, errRedis)
+	toTheEnd()
+	require.Len(t, walk.stuck, 150)
+
+	client.lists["test:queue"] = client.lists["test:queue"][:50] // another instance
+	toTheEnd()
+	assert.Len(t, walk.stuck, 50)
+
+	client.failScript(removeScript, nil)
+	toTheEnd()
+	assert.Empty(t, walk.stuck)
+}
+
+// AC-3 and AC-6: a command that fails doesn't stop the others of its batch.
+func TestRedisQueueConsumer_OneCommandFails_OthersRun(t *testing.T) {
+	for name, tc := range map[string]struct {
+		prepare func(*listRedis)
+		stays   string
+		moved   int
+	}{
+		"removing": {func(c *listRedis) { c.failScript(removeScript, errRedis) }, "valid", 2},
+		"one move": {func(c *listRedis) { c.bad = "bad-1" }, "bad-1", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := newListRedis()
+			store := &fakeStore{refuse: map[string]bool{"bad-1": true, "bad-2": true}}
+			for _, action := range []string{"bad-1", "valid", "bad-2"} {
+				pushEvent(t, client, "test:queue", &AuditEvent{Action: action})
+			}
+			_, err := client.LPush(context.Background(), "test:queue", strings.Repeat("x", maxQueuedEventSize+1))
+			require.NoError(t, err)
+			tc.prepare(client)
+			drainBatch(t, NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil)))
+
+			queued := client.GetListData("test:queue")
+			require.Len(t, queued, 1)
+			assert.Contains(t, queued[0], tc.stays)
+			assert.Len(t, client.GetListData(DefaultFallbackDeadLetterKey), tc.moved)
+			assert.Equal(t, []string{"valid"}, store.actions())
+		})
+	}
+}
+
+// AC-5: of several oversized entries in a row, each is logged when it is removed.
+func TestRedisQueueConsumer_OversizedEntriesInARow_EachLogged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, store, logs := newListRedis(), &fakeStore{}, &syncBuffer{}
+		pushEvent(t, client, "test:queue", &AuditEvent{Action: "first"})
+		for i := range 3 {
+			_, err := client.LPush(context.Background(), "test:queue", strings.Repeat("x", maxQueuedEventSize+1+i))
+			require.NoError(t, err)
+		}
+		pushEvent(t, client, "test:queue", &AuditEvent{Action: "last"})
+		startConsumer(t, client, store, logs)
+		time.Sleep(time.Second)
+
+		assert.Equal(t, []string{"first", "last"}, store.actions())
+		assert.Empty(t, client.GetListData("test:queue"))
+		for i := range 3 {
+			assert.Equal(t, 1, strings.Count(logs.String(), "raw_length="+strconv.Itoa(maxQueuedEventSize+1+i)))
+		}
+	})
+}
+
+// AC-5: an unreadable entry another consumer has removed meanwhile isn't reported as removed again.
+func TestRedisQueueConsumer_UnreadableEntryAlreadyRemoved(t *testing.T) {
+	client, logs := newListRedis(), &syncBuffer{}
+	_, err := client.LPush(context.Background(), "test:queue", "{gone", "{broken!")
+	require.NoError(t, err)
+	pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
+	store := &fakeStore{onCall: func() {
+		client.mu.Lock()
+		client.removeOldest("test:queue", "{gone")
+		client.mu.Unlock()
+	}}
+	drainBatch(t, NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(logs)))
+	assert.Empty(t, client.GetListData("test:queue"))
+	assert.NotContains(t, logs.String(), "raw_length=5")
+	assert.Contains(t, logs.String(), "raw_length=8")
 }
 
 // A batch the store can't write in time is tried again with fewer events.
@@ -1077,6 +1249,62 @@ func TestRedisQueueConsumer_StoreTooSlowForAFullBatch_SmallerBatches(t *testing.
 		startConsumer(t, client, store, nil)
 		time.Sleep(time.Minute)
 		assert.Len(t, store.getEvents(), 100)
+	})
+}
+
+// The smallest batch is one event, also behind events that are stored but can't be removed.
+func TestRedisQueueConsumer_StoreTakesOneEvent_StillStored(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, store := newListRedis(), &fakeStore{}
+		for range 300 {
+			pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
+		}
+		client.failScript(removeScript, errRedis)
+		startConsumer(t, client, store, nil)
+		time.Sleep(time.Second)
+		require.Len(t, store.getEvents(), 300)
+
+		store.mu.Lock()
+		store.most = 1
+		store.mu.Unlock()
+		for range 100 {
+			pushEvent(t, client, "test:queue", &AuditEvent{Action: "b"})
+		}
+		time.Sleep(10 * time.Minute)
+		assert.Len(t, store.getEvents(), 400)
+	})
+}
+
+// After an outage a full queue is stored in large batches again, within 60 seconds.
+func TestRedisQueueConsumer_FullQueueAfterAnOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, store := newListRedis(), &fakeStore{err: errRedis}
+		for range 3000 {
+			pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
+		}
+		startConsumer(t, client, store, nil)
+		time.Sleep(10 * time.Minute)
+		calls := store.callCount()
+		store.setErr(nil)
+		time.Sleep(31 * time.Second)
+		assert.Len(t, store.getEvents(), 3000)
+		assert.Less(t, store.callCount()-calls, 60, "30 full batches and the small ones before them")
+	})
+}
+
+// Only an empty queue is waited for: after a quiet time, a burst is stored batch after batch.
+func TestRedisQueueConsumer_BurstAfterAnEmptyQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, store := newListRedis(), &fakeStore{}
+		consumer := NewRedisQueueConsumer(DefaultRedisQueueConsumerConfig(), client, store, bufTestLogger(nil))
+		require.NoError(t, consumer.Start(context.Background()))
+		defer func() { require.NoError(t, consumer.Shutdown(context.Background())) }()
+		time.Sleep(time.Second)
+		for range 1000 {
+			pushEvent(t, client, DefaultFallbackQueueKey, &AuditEvent{Action: "a"})
+		}
+		time.Sleep(2 * time.Second) // one poll interval
+		assert.Len(t, store.getEvents(), 1000)
 	})
 }
 
