@@ -117,7 +117,8 @@ func bufTestLogger(buf *syncBuffer) *slog.Logger {
 // drainBatch reads and handles one batch, from the oldest entry on.
 func drainBatch(t *testing.T, c *RedisQueueConsumer) {
 	t.Helper()
-	require.NoError(t, c.drainBatch(context.Background(), newQueueWalk()))
+	_, err := c.storeBatch(context.Background(), newQueueState())
+	require.NoError(t, err)
 }
 
 func defaultTestConfig() RedisQueueConsumerConfig {
@@ -862,7 +863,7 @@ func TestRedisQueueConsumer_RemoveFails_EventsBehindStored(t *testing.T) {
 		time.Sleep(30 * time.Second)
 		assert.Empty(t, client.GetListData("test:queue"))
 		assert.Len(t, store.getEvents(), 251, "each stored once")
-		assert.NotContains(t, logs.String(), "unreadable entries", "there were none")
+		assert.NotContains(t, logs.String(), "unreadable entry", "there were none")
 	})
 }
 
@@ -913,7 +914,7 @@ func TestRedisQueueConsumer_RemoveFails_UnreadableEntryStays(t *testing.T) {
 		time.Sleep(time.Second)
 		assert.Equal(t, []string{"valid"}, store.actions())
 		assert.NotContains(t, logs.String(), "unreadable entry removed")
-		assert.Contains(t, logs.String(), `level=ERROR msg="redis queue consumer: unreadable entries could not be removed from the queue" entries=1 error="redis: connection refused"`)
+		assert.Contains(t, logs.String(), `level=ERROR msg="redis queue consumer: unreadable entry could not be removed, it stays in the queue" reason="not an event: invalid JSON at byte 2" raw_length=7 error="redis: connection refused"`)
 
 		client.failScript(removeScript, nil)
 		time.Sleep(30 * time.Second)
@@ -1147,6 +1148,7 @@ func TestRedisQueueConsumer_StoreFails_StuckEntriesBehindNewOnesLeave(t *testing
 		require.NotContains(t, store.actions(), "B")
 
 		store.setErr(errRedis)
+		time.Sleep(25 * time.Second) // two more tries fail
 		client.failScript(removeScript, nil)
 		time.Sleep(30 * time.Second)
 		assert.Len(t, client.GetListData("test:queue"), 100, "C has left")
@@ -1158,21 +1160,6 @@ func TestRedisQueueConsumer_StoreFails_StuckEntriesBehindNewOnesLeave(t *testing
 		assert.Len(t, store.getEvents(), 300)
 		assert.Empty(t, client.GetListData("test:queue"))
 	})
-}
-
-// After the store has failed, the walk passes over new events without another try, and not in the small
-// batches that the store gets.
-func TestRedisQueueConsumer_StoreFailed_WalkGoesOnAtFullSpeed(t *testing.T) {
-	client, store := newListRedis(), &fakeStore{}
-	for range 50 {
-		pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
-	}
-	walk := newQueueWalk()
-	walk.storeErr, walk.storeLimit = errRedis, 1
-	require.NoError(t, NewRedisQueueConsumer(defaultTestConfig(), client, store, bufTestLogger(nil)).drainBatch(context.Background(), walk))
-	assert.Equal(t, 50, walk.depth)
-	assert.Zero(t, store.callCount())
-	assert.Len(t, client.GetListData("test:queue"), 50)
 }
 
 // AC-6: with a Redis that can only send one event in time, the events behind the ones that can't be
@@ -1207,6 +1194,142 @@ func TestRedisQueueConsumer_LongWalk_ReachesNewEvents(t *testing.T) {
 	})
 }
 
+// The consumer forgets an entry that has left the queue, whoever removed it.
+func TestRedisQueueConsumer_ForgetsEntriesThatLeft(t *testing.T) {
+	client := newListRedis()
+	for range 150 {
+		pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
+	}
+	consumer, queue := NewRedisQueueConsumer(defaultTestConfig(), client, &fakeStore{}, bufTestLogger(nil)), newQueueState()
+	retryAll := func() {
+		for again := true; again; again = queue.retry > 0 {
+			consumer.retryBatch(context.Background(), queue)
+		}
+	}
+	client.failScript(removeScript, errRedis)
+	for more := true; more; {
+		var err error
+		more, err = consumer.storeBatch(context.Background(), queue)
+		require.NoError(t, err)
+	}
+	require.Len(t, queue.stuck, 150)
+
+	client.lists["test:queue"] = client.lists["test:queue"][:50] // another instance
+	retryAll()
+	assert.Len(t, queue.stuck, 50)
+
+	client.failScript(removeScript, nil)
+	retryAll()
+	assert.Empty(t, queue.stuck)
+	assert.Zero(t, queue.next)
+	assert.Zero(t, queue.reach)
+}
+
+// New events don't wait until all the entries that can't be removed have had another try.
+func TestRedisQueueConsumer_SlowRetries_NewEventsStoredInBetween(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, store := newListRedis(), &fakeStore{}
+		for range 6000 {
+			pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
+		}
+		client.failScript(removeScript, errRedis)
+		startConsumer(t, client, store, nil)
+		time.Sleep(time.Second)
+		require.Len(t, store.getEvents(), 6000)
+		client.mu.Lock()
+		client.delay = 400 * time.Millisecond // 48 seconds for all
+		client.mu.Unlock()
+		time.Sleep(15 * time.Second)
+		pushEvent(t, client, "test:queue", &AuditEvent{Action: "new"})
+		time.Sleep(10 * time.Second)
+		assert.Len(t, store.getEvents(), 6001)
+	})
+}
+
+// After Redis was slow and removing failed, the queue is stored in large batches again.
+func TestRedisQueueConsumer_RecoversFromSlowRedis(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, store := newListRedis(), &fakeStore{onCall: func() { time.Sleep(10 * time.Millisecond) }}
+		client.delay, client.reads = 5*time.Millisecond, 1
+		client.failScript(removeScript, errRedis)
+		for range 5000 {
+			pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
+		}
+		startConsumer(t, client, store, nil)
+		time.Sleep(5 * time.Minute)
+		client.mu.Lock()
+		client.reads = 0
+		client.mu.Unlock()
+		client.failScript(removeScript, nil)
+		calls := store.callCount()
+		time.Sleep(35 * time.Second)
+		assert.Len(t, store.getEvents(), 5000)
+		assert.Empty(t, client.GetListData("test:queue"))
+		assert.Less(t, store.callCount()-calls, 100)
+	})
+}
+
+// AC-1: a database error is logged and the database tried again, also when entries the consumer
+// remembers are gone and new ones keep coming.
+func TestRedisQueueConsumer_StoreFailsInABusyQueue_TriedAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, store, logs := newListRedis(), &fakeStore{}, &syncBuffer{}
+		for range 100 {
+			pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
+		}
+		client.failScript(removeScript, errRedis)
+		startConsumer(t, client, store, logs)
+		time.Sleep(time.Second)
+		store.setErr(errRedis)
+		client.mu.Lock()
+		client.lists["test:queue"] = nil // another instance
+		client.delay = 2 * time.Millisecond
+		client.mu.Unlock()
+		pushEvent(t, client, "test:queue", &AuditEvent{Action: "b"})
+		for range 30_000 {
+			pushRaw(t, client, "test:queue", nil)
+			time.Sleep(time.Millisecond)
+		}
+		assert.Contains(t, logs.String(), "its events stay in the queue")
+		store.setErr(nil)
+		time.Sleep(31 * time.Second)
+		assert.Contains(t, store.actions(), "b")
+	})
+}
+
+// AC-6: an oversized entry whose removal gets no answer doesn't keep the others in the queue.
+func TestRedisQueueConsumer_OversizedRemovalHangs_OthersLeave(t *testing.T) {
+	client := newListRedis()
+	synctest.Test(t, func(t *testing.T) {
+		pushEvent(t, client, "test:queue", &AuditEvent{Action: "valid"})
+		pushRaw(t, client, "test:queue", nil)
+		_, err := client.LPush(context.Background(), "test:queue", strings.Repeat("x", maxQueuedEventSize+1))
+		require.NoError(t, err)
+		client.hang(removeOversizedScript, true)
+		drainBatch(t, NewRedisQueueConsumer(defaultTestConfig(), client, &fakeStore{}, bufTestLogger(nil)))
+		assert.Len(t, client.GetListData("test:queue"), 1)
+	})
+}
+
+// AC-5: when the Redis client sends the removal of an oversized entry again after a lost answer, the
+// next oversized entry isn't removed in its place, unread and without an error.
+func TestRedisQueueConsumer_OversizedRemovalSentTwice_EachLogged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, logs := newListRedis(), &syncBuffer{}
+		for i := range 2 {
+			_, err := client.LPush(context.Background(), "test:queue", strings.Repeat("x", maxQueuedEventSize+1+i))
+			require.NoError(t, err)
+		}
+		client.twice[removeOversizedScript] = true
+		startConsumer(t, client, &fakeStore{}, logs)
+		time.Sleep(time.Second)
+		assert.Empty(t, client.GetListData("test:queue"))
+		for i := range 2 {
+			assert.Contains(t, logs.String(), `level=ERROR msg="redis queue consumer: unreadable entry had already left the queue" reason="over the size limit of 1049600 bytes" raw_length=`+strconv.Itoa(maxQueuedEventSize+1+i))
+		}
+	})
+}
+
 // However many events have to be moved, a Redis that doesn't answer holds a batch up for 5 seconds.
 func TestRedisQueueConsumer_MovesHang_BatchEndsInTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -1221,25 +1344,6 @@ func TestRedisQueueConsumer_MovesHang_BatchEndsInTime(t *testing.T) {
 	})
 }
 
-// The memory for fingerprints is limited, also when the walk never gets to the end of the queue. The
-// ones the current walk hasn't found go first; an entry that isn't remembered is stored again.
-func TestQueueWalk_RemembersALimitedNumber(t *testing.T) {
-	walk := newQueueWalk()
-	stay := func(from, to int) {
-		for i := from; i < to; i++ {
-			walk.stay(newQueueEntry(strconv.Itoa(i)), errRedis)
-		}
-	}
-	stay(0, maxStuck)
-	require.Len(t, walk.stuck, maxStuck)
-	walk.startAgain()
-	stay(maxStuck, maxStuck+10)
-	assert.Len(t, walk.stuck, 10)
-	stay(maxStuck+10, 2*maxStuck+10)
-	assert.Len(t, walk.stuck, maxStuck)
-	assert.Equal(t, maxStuck+10, walk.depth, "it goes on behind the others all the same")
-}
-
 // AC-6: a Redis that doesn't answer is tried at least every 30 seconds, and everything leaves the
 // queue once it answers.
 func TestRedisQueueConsumer_RedisHangs_TriedEvery30Seconds(t *testing.T) {
@@ -1251,6 +1355,8 @@ func TestRedisQueueConsumer_RedisHangs_TriedEvery30Seconds(t *testing.T) {
 		client.failScript(removeScript, errRedis)
 		startConsumer(t, client, store, nil)
 		time.Sleep(time.Second)
+		_, err := client.LPush(context.Background(), "test:queue", strings.Repeat("x", maxQueuedEventSize+1))
+		require.NoError(t, err)
 		client.hang("", true)
 		time.Sleep(5 * time.Minute)
 		client.hang("", false)
@@ -1261,33 +1367,6 @@ func TestRedisQueueConsumer_RedisHangs_TriedEvery30Seconds(t *testing.T) {
 		assert.Len(t, store.getEvents(), 250)
 		assert.Equal(t, 3, store.callCount(), "each stored once")
 	})
-}
-
-// The consumer forgets an entry that has left the queue, whoever removed it.
-func TestRedisQueueConsumer_ForgetsEntriesThatLeft(t *testing.T) {
-	client := newListRedis()
-	for range 150 {
-		pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
-	}
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, &fakeStore{}, bufTestLogger(nil))
-	walk := newQueueWalk()
-	toTheEnd := func() {
-		walk.startAgain()
-		for !walk.atEnd {
-			require.NoError(t, consumer.drainBatch(context.Background(), walk))
-		}
-	}
-	client.failScript(removeScript, errRedis)
-	toTheEnd()
-	require.Len(t, walk.stuck, 150)
-
-	client.lists["test:queue"] = client.lists["test:queue"][:50] // another instance
-	toTheEnd()
-	assert.Len(t, walk.stuck, 50)
-
-	client.failScript(removeScript, nil)
-	toTheEnd()
-	assert.Empty(t, walk.stuck)
 }
 
 // AC-3 and AC-6: a command that fails doesn't stop the others of its batch.
@@ -1373,7 +1452,7 @@ func TestRedisQueueConsumer_RemoveFails_OversizedEntryStays(t *testing.T) {
 		time.Sleep(time.Second)
 		assert.Equal(t, []string{"valid"}, store.actions())
 		assert.Len(t, client.GetListData("test:queue"), 1)
-		assert.Equal(t, 1, strings.Count(logs.String(), "unreadable entries could not be removed"))
+		assert.Equal(t, 1, strings.Count(logs.String(), "unreadable entry could not be removed"))
 
 		client.failScript(removeOversizedScript, nil)
 		time.Sleep(30 * time.Second)
@@ -1499,12 +1578,10 @@ func TestRedisQueueConsumer_FullQueueAfterARedisOutage(t *testing.T) {
 		client.failScript(readOldestScript, errRedis)
 		startConsumer(t, client, store, nil)
 		time.Sleep(10 * time.Minute)
-		reads := client.evalCount(readOldestScript)
 		client.failScript(readOldestScript, nil)
 		time.Sleep(31 * time.Second)
 		assert.Len(t, store.getEvents(), 3000)
 		assert.Less(t, store.callCount(), 60)
-		assert.Positive(t, reads)
 	})
 }
 
