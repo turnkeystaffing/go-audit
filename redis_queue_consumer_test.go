@@ -1393,6 +1393,31 @@ func TestRedisQueueConsumer_SomeReadsFail_StuckEntriesTriedInTime(t *testing.T) 
 	})
 }
 
+// While Redis can't be read at all, the wait between two tries grows, also with stuck entries.
+func TestRedisQueueConsumer_AllReadsFail_BacksOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := newListRedis()
+		pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
+		client.failScript(removeScript, errRedis)
+		startConsumer(t, client, &fakeStore{}, nil)
+		time.Sleep(time.Second)
+		client.failScript(readOldestScript, errRedis)
+		before := client.evalCount(readOldestScript)
+		time.Sleep(time.Minute)
+		assert.LessOrEqual(t, client.evalCount(readOldestScript)-before, 16, "1, 2, 4, 8, 10 seconds for stuck entries, up to 30 for new ones")
+		assert.Zero(t, client.evalCount(deadLetterScript), "nothing was refused, so nothing is sent")
+	})
+}
+
+// A batch of refused events only sends no removal.
+func TestRedisQueueConsumer_OnlyRefusedEvents_NoRemovalSent(t *testing.T) {
+	client := newListRedis()
+	pushRaw(t, client, "test:queue", nil)
+	drainBatch(t, NewRedisQueueConsumer(defaultTestConfig(), client, &fakeStore{}, bufTestLogger(nil)))
+	assert.Empty(t, client.GetListData("test:queue"))
+	assert.Zero(t, client.evalCount(removeScript))
+}
+
 // AC-6: events that were passed over are stored, and the oldest stuck entries tried again, also when
 // more entries get stuck as fast as others are tried.
 func TestRedisQueueConsumer_EntriesKeepGettingStuck_PassedOverEventsStored(t *testing.T) {
