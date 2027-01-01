@@ -34,7 +34,7 @@ const (
 
 // slowBatchBytes is the size from which a batch that couldn't be taken off the queue in time may just
 // be too large to send, so the next try is smaller. With less, it is Redis that doesn't answer.
-const slowBatchBytes = 256 << 10
+const slowBatchBytes = 64 << 10
 
 // queueCommandTimeout is the deadline of each read of the queue, and of all the commands together that
 // take the entries of one batch off it. A client without ContextTimeoutEnabled (the default) still
@@ -407,14 +407,17 @@ type queueState struct {
 	passing bool
 	pass    int // its number
 	started time.Time
-	end     int   // what reach was at its start: entries that get stuck meanwhile are for the next one
-	found   int   // what reach is, going by the entries it has found
-	failed  int   // how many still couldn't leave the queue
-	failure error // the last reason
+	end     int // what reach was at its start: entries that get stuck meanwhile are for the next one
+	found   int // what reach is, going by the entries it has found
+	failed  int // how many still couldn't leave the queue
+	// slowLimit is the smallest limit after a batch that took too long. The next pass starts with it:
+	// the batches behind that one may have made the limit grow again.
+	slowLimit int
+	failure   error // the last reason
 }
 
 func newQueueState() *queueState {
-	return &queueState{stuck: map[fingerprint]stuckEntry{}, storeLimit: maxBatchEvents, retryLimit: maxBatchEvents}
+	return &queueState{stuck: map[fingerprint]stuckEntry{}, storeLimit: maxBatchEvents, retryLimit: maxBatchEvents, slowLimit: maxBatchEvents}
 }
 
 // entry turns an answer of readOldest into an entry.
@@ -462,6 +465,7 @@ func (q *queueState) startPass() {
 	q.passing, q.started, q.end = true, time.Now(), q.reach
 	q.pass++
 	q.retry, q.found, q.failed, q.failure = 0, 0, 0, nil
+	q.retryLimit, q.slowLimit = min(q.retryLimit, q.slowLimit), maxBatchEvents
 }
 
 // endPass ends a pass. It forgets the entries that neither this pass nor the last one found: they have
@@ -491,6 +495,9 @@ func more(limit int) int { return min(maxBatchEvents, limit+1+limit/4) }
 // still in the queue, and is the next one again.
 func (c *RedisQueueConsumer) storeBatch(ctx context.Context, q *queueState) (found bool, err error) {
 	entries, err := c.readBatch(ctx, q, q.next, maxBatchEvents, &q.storeLimit)
+	if err == nil && len(entries) == 0 && q.next == 0 {
+		clear(q.stuck) // the queue is empty: another consumer has taken them
+	}
 	if err != nil || len(entries) == 0 {
 		return false, err
 	}
@@ -568,6 +575,7 @@ func (c *RedisQueueConsumer) retryBatch(ctx context.Context, q *queueState) (pas
 		q.retryLimit = more(q.retryLimit)
 	case totalSize(known) > slowBatchBytes:
 		q.retryLimit = fewer(len(entries))
+		q.slowLimit = min(q.slowLimit, q.retryLimit)
 	}
 	for _, entry := range entries {
 		switch {
@@ -666,9 +674,9 @@ func (c *RedisQueueConsumer) readOldest(ctx context.Context, skip, limit int) ([
 }
 
 // takeOff takes entries off the queue, which are among the depth oldest: it moves those with an event
-// ID to the dead-letter list and removes the others. It marks the ones that are gone, returns the last
-// error, and logs each entry that wasn't stored, except that a known one still can't leave. It also
-// runs when ctx has ended: the events are stored.
+// ID to the dead-letter list and removes the others. It marks the ones that are gone, and returns the
+// errors. It logs each entry that wasn't stored, except a known one that still can't leave. It also runs
+// when ctx has ended: the events are stored.
 func (c *RedisQueueConsumer) takeOff(ctx context.Context, entries []*queueEntry, depth int) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queueCommandTimeout)
 	defer cancel()
@@ -763,7 +771,7 @@ func (c *RedisQueueConsumer) moveToDeadLetters(ctx context.Context, entries []*q
 		switch {
 		case err != nil:
 			if !entry.known {
-				c.log.Error("redis queue consumer: event could not be moved to dead-letter list, it stays in the queue", append(attrs, "error", err)...)
+				c.log.Error("redis queue consumer: event could not be moved to dead-letter list, or the answer was lost: trying again", append(attrs, "error", err)...)
 			}
 		case moved[i]:
 			c.log.Error("redis queue consumer: event moved to dead-letter list", attrs...)

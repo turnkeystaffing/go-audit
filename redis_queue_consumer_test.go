@@ -898,11 +898,11 @@ func TestRedisQueueConsumer_MoveFails_EventsBehindStored(t *testing.T) {
 		assert.Len(t, store.getEvents(), 150)
 		assert.Equal(t, []string{bad, noService}, client.GetListData("test:queue"), "only these stay")
 		assert.Empty(t, client.GetListData(DefaultFallbackDeadLetterKey))
-		assert.Equal(t, 1, strings.Count(logs.String(), "event could not be moved to dead-letter list, it stays in the queue\" event_id="+noServiceID.String()), "a retry logs one line for all")
+		assert.Equal(t, 1, strings.Count(logs.String(), "event could not be moved to dead-letter list, or the answer was lost: trying again\" event_id="+noServiceID.String()), "a retry logs one line for all")
 		assert.Contains(t, logs.String(), `level=ERROR msg="redis queue consumer: entries still can't leave the queue" entries=2 error="redis: connection refused"`)
 		assert.NotContains(t, logs.String(), "stored events could not be removed", "those were removed")
 		assert.Zero(t, client.evalCount(removeOversizedScript), "there was no such entry")
-		assert.Contains(t, logs.String(), `level=ERROR msg="redis queue consumer: event could not be moved to dead-letter list, it stays in the queue" event_id=`+noServiceID.String()+` reason="metadata.service is missing" dead_letter_key=audit:fallback:deadletter error="redis: connection refused"`)
+		assert.Contains(t, logs.String(), `level=ERROR msg="redis queue consumer: event could not be moved to dead-letter list, or the answer was lost: trying again" event_id=`+noServiceID.String()+` reason="metadata.service is missing" dead_letter_key=audit:fallback:deadletter error="redis: connection refused"`)
 
 		client.failScript(deadLetterScript, nil)
 		time.Sleep(30 * time.Second)
@@ -1236,13 +1236,14 @@ func TestQueueState_Places(t *testing.T) {
 // A pass ends without a read when all that was left of it has been stored and removed meanwhile, and
 // what got stuck behind its end stays known.
 func TestRedisQueueConsumer_RestOfThePassGone_StuckEntriesStayKnown(t *testing.T) {
-	client := newListRedis()
-	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, &fakeStore{}, bufTestLogger(nil))
+	client, logs := newListRedis(), &syncBuffer{}
+	consumer := NewRedisQueueConsumer(defaultTestConfig(), client, &fakeStore{}, bufTestLogger(logs))
 	q := newQueueState()
-	q.passing, q.pass, q.next, q.reach = true, 1, 5, 5
+	q.passing, q.pass, q.next, q.reach, q.failed, q.failure = true, 1, 5, 5, 3, errRedis
 	q.remember(&queueEntry{reason: "behind the end"})
 	consumer.retryBatch(context.Background(), q)
 	assert.Zero(t, client.evalCount(readOldestScript))
+	assert.Contains(t, logs.String(), `entries still can't leave the queue" entries=3 error="redis: connection refused"`)
 	assert.False(t, q.passing)
 	assert.Len(t, q.stuck, 1)
 	assert.Equal(t, 5, q.next)
@@ -1527,9 +1528,79 @@ func TestRedisQueueConsumer_ManyRefusedEventsStuck_TriedInTime(t *testing.T) {
 		client.delay = 10 * time.Millisecond
 		client.failScript(deadLetterScript, errRedis)
 		startConsumer(t, client, &fakeStore{}, logs)
-		time.Sleep(5*time.Minute + 10*time.Second)
-		assert.GreaterOrEqual(t, strings.Count(logs.String(), "entries still can't leave the queue\" entries=10000"), 10)
+		time.Sleep(30 * time.Second)
+		for range 10 {
+			before := strings.Count(logs.String(), "entries still can't leave the queue\" entries=10000")
+			time.Sleep(20 * time.Second) // so the gap between two tries is under 30, wherever they fall
+			assert.Greater(t, strings.Count(logs.String(), "entries still can't leave the queue\" entries=10000"), before)
+		}
 	})
+}
+
+// The same for refused events that take too long to move together, also small ones on a very slow
+// connection.
+func TestRedisQueueConsumer_MoveTooSlow_SmallerBatches(t *testing.T) {
+	for _, tc := range []struct{ events, size, sends int }{{60, 40 << 10, 1 << 20}, {2, 100 << 10, 150 << 10}} {
+		synctest.Test(t, func(t *testing.T) {
+			client, store := newListRedis(), &fakeStore{refuse: map[string]bool{"bad": true}}
+			for range tc.events {
+				pushEvent(t, client, "test:queue", &AuditEvent{Action: "bad", ContextData: map[string]interface{}{"blob": strings.Repeat("x", tc.size)}})
+			}
+			client.sends = tc.sends
+			startConsumer(t, client, store, nil)
+			time.Sleep(5 * time.Minute)
+			assert.Empty(t, client.GetListData("test:queue"))
+			assert.Len(t, client.GetListData(DefaultFallbackDeadLetterKey), tc.events)
+		})
+	}
+}
+
+// Large events that only leave one by one do so also while smaller ones keep coming and leave together.
+func TestRedisQueueConsumer_RemovalTooSlow_SteadyTraffic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := newListRedis()
+		push := func(n, size int) {
+			for range n {
+				pushEvent(t, client, "test:queue", &AuditEvent{Action: "a", ContextData: map[string]interface{}{"blob": strings.Repeat("x", size<<10)}})
+			}
+		}
+		push(2, 400)
+		client.sends = 700 << 10
+		startConsumer(t, client, &fakeStore{}, nil)
+		for range 120 {
+			push(60, 13)
+			time.Sleep(5 * time.Second)
+		}
+		for _, entry := range client.GetListData("test:queue") {
+			assert.Less(t, len(entry), 100<<10)
+		}
+	})
+}
+
+// What another consumer has taken off the queue is forgotten once the queue is empty, also when a new
+// event came before the next try.
+func TestRedisQueueConsumer_OthersEmptyTheQueue_Forgotten(t *testing.T) {
+	client := newListRedis()
+	consumer, q := NewRedisQueueConsumer(defaultTestConfig(), client, &fakeStore{}, bufTestLogger(nil)), newQueueState()
+	store := func() {
+		_, err := consumer.storeBatch(context.Background(), q)
+		require.NoError(t, err)
+	}
+	for range 50 {
+		pushEvent(t, client, "test:queue", &AuditEvent{Action: "a"})
+	}
+	client.failScript(removeScript, errRedis)
+	store()
+	require.Len(t, q.stuck, 50)
+	client.lists["test:queue"] = nil
+	client.failScript(removeScript, nil)
+	pushEvent(t, client, "test:queue", &AuditEvent{Action: "b"})
+	for again := true; again; again = q.passing {
+		consumer.retryBatch(context.Background(), q)
+	}
+	store()
+	store() // finds nothing more
+	assert.Empty(t, q.stuck)
 }
 
 // A batch that took too long to remove doesn't grow again before it was removed: the events that can

@@ -388,10 +388,13 @@ func TestRedisQueueConsumer_Integration_DeadLetterScript(t *testing.T) {
 	t.Run("already moved by another instance", func(t *testing.T) {
 		k := newSharedKeyRedis(t, 0)
 		require.NoError(t, k.raw.LPush(ctx, k.queue, "other").Err())
+		require.NoError(t, k.raw.LPush(ctx, k.dead, "bad").Err())
+		require.NoError(t, k.raw.Expire(ctx, k.dead, 30*time.Second).Err())
 		moved, err := move(k.raw, k, 9, 60, "bad").Slice()
 		require.NoError(t, err)
 		assert.Empty(t, moved)
-		assert.Empty(t, k.oldestFirst(t, k.dead))
+		assert.Equal(t, []string{"bad"}, k.oldestFirst(t, k.dead))
+		assert.LessOrEqual(t, k.raw.TTL(ctx, k.dead).Val(), 30*time.Second, "nothing was moved, so the TTL stays")
 	})
 
 	for _, denied := range []string{"lpush", "lrem"} {
