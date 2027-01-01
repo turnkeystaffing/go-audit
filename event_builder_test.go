@@ -385,14 +385,14 @@ func TestEventValidation(t *testing.T) {
 		event := NewEventBuilder().
 			WithAction(testActionLogin).
 			Build()
-		event.Outcome = "invalid_outcome"
+		event.Outcome = "jane.doe@example.com"
 
 		// Execute
 		err := event.Validate()
 
 		// Assert
 		assert.Error(t, err, "Event with invalid outcome should fail validation")
-		assert.Contains(t, err.Error(), "invalid audit event outcome")
+		assert.EqualError(t, err, "invalid audit event outcome: result must be success, failure, or partial", "without the value: it may be personal data, and the error is logged")
 	})
 
 	t.Run("InvalidIPAddress_FailsValidation", func(t *testing.T) {
@@ -400,7 +400,7 @@ func TestEventValidation(t *testing.T) {
 		event := NewEventBuilder().
 			WithAction(testActionLogin).
 			WithSuccess().
-			WithHTTPContext("invalid-ip", "Mozilla/5.0").
+			WithHTTPContext("jane.doe@example.com", "Mozilla/5.0").
 			Build()
 
 		// Execute
@@ -408,7 +408,7 @@ func TestEventValidation(t *testing.T) {
 
 		// Assert
 		assert.Error(t, err, "Event with invalid IP should fail validation")
-		assert.Contains(t, err.Error(), "invalid IP address")
+		assert.EqualError(t, err, "invalid IP address in ip_address", "without the value: it may be personal data, and the error is logged")
 	})
 
 	t.Run("ValidIPv4Address_PassesValidation", func(t *testing.T) {

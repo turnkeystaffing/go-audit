@@ -70,7 +70,7 @@ func (c *RedisQueueWriterConfig) Validate() {
 
 // RedisQueueWriter implements AuditWriter for Redis List-based fallback queuing.
 // Events are serialized to JSON and pushed to a Redis List via LPUSH.
-// The service-side queue consumer (RedisQueueConsumer) drains this queue via BRPOP.
+// The service-side queue consumer (RedisQueueConsumer) stores the queue's events and then removes them.
 //
 // WriteBatch returns errors on failure. When used with DispatchChain strategy, the
 // AuditRouter will try the next writer in registration order (typically FileWriter).

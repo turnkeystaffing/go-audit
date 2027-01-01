@@ -35,8 +35,8 @@ func TestSharedKeys_ClientWithoutViewRefused(t *testing.T) {
 	assert.PanicsWithValue(t,
 		"NewRedisQueueConsumer: redis: client has no unprefixed view, so shared keys are not reachable through it: implement Unprefixed (a client without a prefix returns itself)",
 		func() {
-			NewRedisQueueConsumer(RedisQueueConsumerConfig{QueueKey: DefaultFallbackQueueKey, BRPOPTimeout: time.Millisecond},
-				client, &mockAuditLogger{}, testLogger())
+			NewRedisQueueConsumer(RedisQueueConsumerConfig{QueueKey: DefaultFallbackQueueKey, PollInterval: time.Millisecond},
+				client, &fakeStore{}, testLogger())
 		})
 
 	cfg := testProducerRouterConfig(t)
@@ -57,8 +57,8 @@ func TestSharedKeys_ClientWithViewAccepted(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, err := NewRedisQueueWriter(withTestService(DefaultRedisQueueWriterConfig()), client, testLogger())
 			require.NoError(t, err)
-			NewRedisQueueConsumer(RedisQueueConsumerConfig{QueueKey: DefaultFallbackQueueKey, BRPOPTimeout: time.Millisecond},
-				client, &mockAuditLogger{}, testLogger())
+			NewRedisQueueConsumer(RedisQueueConsumerConfig{QueueKey: DefaultFallbackQueueKey, PollInterval: time.Millisecond},
+				client, &fakeStore{}, testLogger())
 		})
 	}
 }
@@ -102,12 +102,12 @@ func TestNewRedisQueueWriter_ConfigClientWins(t *testing.T) {
 
 // An empty QueueKey means the default, as the config documents, not the literal key "".
 func TestNewRedisQueueConsumer_EmptyQueueKeyDefaults(t *testing.T) {
-	client := pkgredis.NewMockRedisClient()
+	client := newListRedis()
 	ctx := context.Background()
 	_, err := client.LPush(ctx, DefaultFallbackQueueKey, "not-json")
 	require.NoError(t, err)
 
-	c := NewRedisQueueConsumer(RedisQueueConsumerConfig{BRPOPTimeout: time.Millisecond}, client, &mockAuditLogger{}, testLogger())
+	c := NewRedisQueueConsumer(RedisQueueConsumerConfig{PollInterval: time.Millisecond}, client, &fakeStore{}, testLogger())
 	require.NoError(t, c.Start(ctx))
 	require.Eventually(t, func() bool {
 		n, _ := client.LLen(ctx, DefaultFallbackQueueKey)
@@ -180,7 +180,7 @@ func TestSharedKeys_LazyClientNotConnectedAtStartup(t *testing.T) {
 
 	_, err := NewRedisQueueWriter(withTestService(DefaultRedisQueueWriterConfig()), lazy, testLogger())
 	require.NoError(t, err)
-	NewRedisQueueConsumer(RedisQueueConsumerConfig{BRPOPTimeout: time.Millisecond}, lazy, &mockAuditLogger{}, testLogger())
+	NewRedisQueueConsumer(RedisQueueConsumerConfig{PollInterval: time.Millisecond}, lazy, &fakeStore{}, testLogger())
 	cfg := testProducerRouterConfig(t)
 	cfg.RedisQueue.Client = lazy
 	_, err = NewProducerRouter(cfg, testLogger())
@@ -212,21 +212,21 @@ func TestRedisQueueWriter_Health_NotStoredUntilAPushIsStored(t *testing.T) {
 }
 
 // The audit service's consumer on a lazy client whose resolved client has no unprefixed view
-// (go-redis v0.3.1 fails its view closed) reads nothing: BRPOP errors, the consumer backs off,
+// (go-redis v0.3.1 fails its view closed) reads nothing: the read fails, the consumer backs off,
 // and neither the queue nor the dead-letter list changes, under the literal key or a prefix.
 func TestRedisQueueConsumer_LazyClientWithoutViewReadsNothing(t *testing.T) {
 	ctx := context.Background()
-	store := pkgredis.NewMockRedisClient()
-	_, err := store.LPush(ctx, DefaultFallbackQueueKey, "queued-event")
+	redis := pkgredis.NewMockRedisClient()
+	_, err := redis.LPush(ctx, DefaultFallbackQueueKey, "queued-event")
 	require.NoError(t, err)
 	var mu sync.Mutex
 	var warnings []string
 	lazy := pkgredis.NewLazyFallbackClient(func() (pkgredis.RedisClient, error) {
-		return prefixOnlyRedis{store}, nil
+		return prefixOnlyRedis{redis}, nil
 	}, func(msg string) { mu.Lock(); defer mu.Unlock(); warnings = append(warnings, msg) })
 
-	router := &mockAuditLogger{}
-	c := NewRedisQueueConsumer(RedisQueueConsumerConfig{BRPOPTimeout: time.Millisecond}, lazy, router, testLogger())
+	store := &fakeStore{}
+	c := NewRedisQueueConsumer(RedisQueueConsumerConfig{PollInterval: time.Millisecond}, lazy, store, testLogger())
 	require.NoError(t, c.Start(ctx))
 	require.Eventually(t, func() bool {
 		mu.Lock()
@@ -235,11 +235,11 @@ func TestRedisQueueConsumer_LazyClientWithoutViewReadsNothing(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond, "the consumer reached the lazy client's view")
 	require.NoError(t, c.Shutdown(ctx))
 
-	assert.Empty(t, router.getEvents())
-	n, err := store.LLen(ctx, DefaultFallbackQueueKey)
+	assert.Empty(t, store.getEvents())
+	n, err := redis.LLen(ctx, DefaultFallbackQueueKey)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), n, "the queued event is still there")
-	n, err = store.LLen(ctx, DefaultFallbackDeadLetterKey)
+	n, err = redis.LLen(ctx, DefaultFallbackDeadLetterKey)
 	require.NoError(t, err)
 	assert.Zero(t, n, "nothing dead-lettered")
 	mu.Lock()

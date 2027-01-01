@@ -759,8 +759,8 @@ func eventOfUnstampedSize(t *testing.T, size int) FinalAuditEvent {
 
 // An event the consumer accepted before the stamp existed (up to 1 MiB) must still be
 // accepted with the largest stamp: 100 characters, none of them JSON-escaped.
-func TestRedisQueueWriter_StampedEventAtOldLimit_ConsumerRoutesIt(t *testing.T) {
-	client := newQueueRedis()
+func TestRedisQueueWriter_StampedEventAtOldLimit_ConsumerStoresIt(t *testing.T) {
+	client := newListRedis()
 	cfg := DefaultRedisQueueWriterConfig()
 	cfg.ServiceName = strings.Repeat("a", MaxServiceNameLength) // the longest stamp (no allowed character is JSON-escaped)
 	w, err := NewRedisQueueWriter(cfg, client, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -772,11 +772,11 @@ func TestRedisQueueWriter_StampedEventAtOldLimit_ConsumerRoutesIt(t *testing.T) 
 	require.Len(t, queued, 1, "the writer never refuses or drops an event")
 	require.Greater(t, len(queued[0]), 1<<20, "the stamp makes it larger than 1 MiB")
 
-	router := &mockAuditLogger{}
-	consumer := NewRedisQueueConsumer(DefaultRedisQueueConsumerConfig(), client, router, bufTestLogger(nil))
-	require.NoError(t, consumer.drainOne(context.Background()))
-	require.Len(t, router.getEvents(), 1, "the consumer leaves room for the stamp")
-	assert.Equal(t, event.ID, router.getEvents()[0].ID)
+	store := &fakeStore{}
+	consumer := NewRedisQueueConsumer(DefaultRedisQueueConsumerConfig(), client, store, bufTestLogger(nil))
+	drainBatch(t, consumer)
+	require.Len(t, store.getEvents(), 1, "the consumer leaves room for the stamp")
+	assert.Equal(t, event.ID, store.getEvents()[0].ID)
 }
 
 func TestRedisQueueWriter_WriteBatch_LargeEvent_QueuedAsIs(t *testing.T) {
