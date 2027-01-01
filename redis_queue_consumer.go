@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
-	"slices"
 	"sync/atomic"
 	"time"
 
@@ -34,7 +33,7 @@ const (
 )
 
 // slowBatchBytes is the size from which a batch that couldn't be taken off the queue in time may just
-// be too large to send, so the next one is smaller. With less, it is Redis that doesn't answer.
+// be too large to send, so the next try is smaller. With less, it is Redis that doesn't answer.
 const slowBatchBytes = 256 << 10
 
 // queueCommandTimeout is the deadline of each read of the queue, and of all the commands together that
@@ -90,7 +89,7 @@ return removed`
 
 // removeOversizedScript removes the entry of ARGV[2] bytes with the hash ARGV[3] from the queue KEYS[1],
 // down to the depth ARGV[1]. It returns 1, or 0 without such an entry: when the client sends it again
-// after a lost answer, it removes nothing else than a second entry with the same content.
+// after a lost answer, it removes nothing else than a second such entry.
 const removeOversizedScript = hashFunction + `for i = tonumber(ARGV[1]), 1, -1 do
   local entry = redis.call('LINDEX', KEYS[1], -i)
   if entry and #entry == tonumber(ARGV[2]) and hash(entry) == ARGV[3] then
@@ -99,25 +98,29 @@ const removeOversizedScript = hashFunction + `for i = tonumber(ARGV[1]), 1, -1 d
 end
 return 0`
 
-// deadLetterScript moves the entry ARGV[2] from the queue KEYS[1] to the dead-letter list KEYS[2]
-// and gives that list the TTL of ARGV[3] seconds (0 = leave it as it is). ARGV[1] is the depth. It
-// returns 1, or 0 when the entry is no longer in the queue.
+// deadLetterScript moves entries from the queue KEYS[1] to the dead-letter list KEYS[2], the oldest
+// first, and gives that list the TTL of ARGV[2] seconds (0 = leave it as it is). ARGV[1] is the depth,
+// the entries follow. It returns which of them it moved (0 = the first); the others are no longer in
+// the queue.
 //
 // Redis doesn't undo a script that fails halfway, so it first asks whether the Redis user may run all
 // the commands: otherwise an entry could stay in both lists, or without an expiry. An entry that is
 // already among the newest 10,000 of the dead-letter list isn't added again: a producer can queue an
 // event twice when it doesn't get Redis's answer.
-const deadLetterScript = `local ttl = tonumber(ARGV[3])
-if not (redis.acl_check_cmd('LPUSH', KEYS[2], ARGV[2]) and redis.acl_check_cmd('LREM', KEYS[1], -1, ARGV[2])
+const deadLetterScript = `local ttl, moved = tonumber(ARGV[2]), {}
+if not (redis.acl_check_cmd('LPUSH', KEYS[2], '') and redis.acl_check_cmd('LREM', KEYS[1], -1, '')
   and (ttl == 0 or redis.acl_check_cmd('EXPIRE', KEYS[2], ttl))) then
   return redis.error_reply('NOPERM no permission to run lpush, lrem or expire')
 end
-if not redis.call('LPOS', KEYS[1], ARGV[2], 'RANK', -1, 'MAXLEN', ARGV[1]) then return 0 end
-if not redis.call('LPOS', KEYS[2], ARGV[2], 'MAXLEN', 10000) then
-  redis.call('LPUSH', KEYS[2], ARGV[2])
+for i = 3, #ARGV do
+  if redis.call('LPOS', KEYS[1], ARGV[i], 'RANK', -1, 'MAXLEN', ARGV[1]) then
+    if not redis.call('LPOS', KEYS[2], ARGV[i], 'MAXLEN', 10000) then redis.call('LPUSH', KEYS[2], ARGV[i]) end
+    redis.call('LREM', KEYS[1], -1, ARGV[i])
+    moved[#moved + 1] = i - 3
+  end
 end
-if ttl > 0 then redis.call('EXPIRE', KEYS[2], ttl) end
-return redis.call('LREM', KEYS[1], -1, ARGV[2])`
+if ttl > 0 and #moved > 0 then redis.call('EXPIRE', KEYS[2], ttl) end
+return moved`
 
 // EventStore stores queued events for RedisQueueConsumer.
 type EventStore interface {
@@ -319,7 +322,7 @@ func (c *RedisQueueConsumer) runLoop(ctx context.Context) {
 			continue
 		}
 		if canStore {
-			more, err := c.storeBatch(ctx, queue)
+			found, err := c.storeBatch(ctx, queue)
 			if ctx.Err() != nil {
 				continue // ends the loop
 			}
@@ -332,7 +335,7 @@ func (c *RedisQueueConsumer) runLoop(ctx context.Context) {
 					"consecutive_errors", consecutiveErrors,
 					"backoff", delay)
 				storeAt = time.Now().Add(delay)
-			case !more:
+			case !found:
 				consecutiveErrors = 0
 				storeAt = time.Now().Add(c.pollInterval)
 			default:
@@ -423,7 +426,7 @@ func (q *queueState) entry(reply interface{}) *queueEntry {
 		size, _ := oversized[0].(int64)
 		entry.size = int(size)
 		entry.hash, _ = oversized[1].(string)
-		entry.key = sha256.Sum256([]byte(entry.hash))
+		entry.key = sha256.Sum256(fmt.Appendf(nil, "%d %s", size, entry.hash))
 		entry.reason = fmt.Sprintf("over the size limit of %d bytes", maxQueuedEventSize)
 	}
 	if known, ok := q.stuck[entry.key]; ok {
@@ -486,7 +489,7 @@ func more(limit int) int { return min(maxBatchEvents, limit+1+limit/4) }
 // storeBatch reads the next batch, stores its events, and takes off the queue what is stored, refused
 // or unreadable. It returns false when there was nothing to read. After an error the whole batch is
 // still in the queue, and is the next one again.
-func (c *RedisQueueConsumer) storeBatch(ctx context.Context, q *queueState) (more bool, err error) {
+func (c *RedisQueueConsumer) storeBatch(ctx context.Context, q *queueState) (found bool, err error) {
 	entries, err := c.readBatch(ctx, q, q.next, maxBatchEvents, &q.storeLimit)
 	if err != nil || len(entries) == 0 {
 		return false, err
@@ -509,7 +512,7 @@ func (c *RedisQueueConsumer) storeBatch(ctx context.Context, q *queueState) (mor
 	if len(events) > 0 {
 		refused, err := c.store.Store(ctx, events)
 		if err != nil {
-			q.storeLimit = fewer(min(q.storeLimit, len(entries)))
+			q.storeLimit = fewer(len(entries))
 			return false, err
 		}
 		for _, i := range refused {
@@ -528,12 +531,17 @@ func (c *RedisQueueConsumer) storeBatch(ctx context.Context, q *queueState) (mor
 		q.goBehind(&q.next, entry)
 	}
 	q.reach = max(q.reach, q.next)
+	q.storeLimit = more(q.storeLimit)
 	return true, nil
 }
 
 // retryBatch tries again to take the next stuck entries off the queue. It returns true when it has found
 // an entry that was passed over and has to be stored first.
 func (c *RedisQueueConsumer) retryBatch(ctx context.Context, q *queueState) (passedOver bool) {
+	if q.passing && q.retry >= q.end { // the rest of them has been stored and removed meanwhile
+		c.endPass(q)
+		return false
+	}
 	if !q.passing {
 		q.startPass()
 	}
@@ -555,7 +563,10 @@ func (c *RedisQueueConsumer) retryBatch(ctx context.Context, q *queueState) (pas
 		}
 	}
 	err = c.takeOff(ctx, known, q.retry+len(entries))
-	if isTimeout(err) && len(entries) > 1 && totalSize(known) > slowBatchBytes {
+	switch {
+	case !isTimeout(err):
+		q.retryLimit = more(q.retryLimit)
+	case totalSize(known) > slowBatchBytes:
 		q.retryLimit = fewer(len(entries))
 	}
 	for _, entry := range entries {
@@ -574,16 +585,23 @@ func (c *RedisQueueConsumer) retryBatch(ctx context.Context, q *queueState) (pas
 
 	if len(entries) == 0 { // the queue is shorter than it was
 		q.next, q.reach = min(q.next, q.retry), q.retry
+		if q.retry == 0 {
+			clear(q.stuck) // it is empty
+		}
 	}
 	if len(entries) == 0 || q.retry >= q.end {
-		if q.failed > 0 {
-			c.log.Error("redis queue consumer: entries still can't leave the queue",
-				"entries", q.failed,
-				"error", q.failure)
-		}
-		q.endPass()
+		c.endPass(q)
 	}
 	return passedOver
+}
+
+func (c *RedisQueueConsumer) endPass(q *queueState) {
+	if q.failed > 0 {
+		c.log.Error("redis queue consumer: entries still can't leave the queue",
+			"entries", q.failed,
+			"error", q.failure)
+	}
+	q.endPass()
 }
 
 func isTimeout(err error) bool {
@@ -618,8 +636,8 @@ func (e *queueEntry) parse() *AuditEvent {
 	return &event.AuditEvent
 }
 
-// readBatch reads the entries behind the skipped ones, at most count and at most limit, and adjusts
-// limit for the next batch.
+// readBatch reads the entries behind the skipped ones, at most count and at most limit. After an error
+// it makes limit smaller for the next batch.
 func (c *RedisQueueConsumer) readBatch(ctx context.Context, q *queueState, skip, count int, limit *int) ([]*queueEntry, error) {
 	count = min(count, *limit)
 	replies, err := c.readOldest(ctx, skip, count)
@@ -627,7 +645,6 @@ func (c *RedisQueueConsumer) readBatch(ctx context.Context, q *queueState, skip,
 		*limit = fewer(count)
 		return nil, err
 	}
-	*limit = more(*limit)
 	entries := make([]*queueEntry, 0, len(replies))
 	for _, reply := range replies {
 		entries = append(entries, q.entry(reply))
@@ -673,20 +690,37 @@ func (c *RedisQueueConsumer) takeOff(ctx context.Context, entries []*queueEntry,
 	if len(remove) > 0 {
 		err = c.removeEntries(ctx, remove, depth)
 	}
-	for _, entry := range dead {
-		if moveErr := c.moveToDeadLetters(ctx, entry, depth); moveErr != nil {
-			err = moveErr
-		}
+	if len(dead) > 0 {
+		err = errors.Join(err, c.moveToDeadLetters(ctx, dead, depth))
 	}
 	return err
 }
 
-func (c *RedisQueueConsumer) removeEntries(ctx context.Context, entries []*queueEntry, depth int) error {
-	args := []interface{}{depth}
+// evalEntries runs a script on entries and returns which of them it has taken off the queue, by index.
+// Without an error all of them are gone.
+func (c *RedisQueueConsumer) evalEntries(ctx context.Context, script string, keys []string, args []interface{}, entries []*queueEntry) (taken []bool, err error) {
 	for _, entry := range entries {
 		args = append(args, entry.raw)
 	}
-	reply, err := c.redisClient.Eval(ctx, removeScript, []string{c.queueKey}, args...)
+	reply, err := c.redisClient.Eval(ctx, script, keys, args...)
+	if err != nil {
+		return nil, err
+	}
+	taken = make([]bool, len(entries))
+	indexes, _ := reply.([]interface{}) // the noop client answers nil
+	for _, index := range indexes {
+		if i, ok := index.(int64); ok {
+			taken[i] = true
+		}
+	}
+	for _, entry := range entries {
+		entry.gone = true
+	}
+	return taken, nil
+}
+
+func (c *RedisQueueConsumer) removeEntries(ctx context.Context, entries []*queueEntry, depth int) error {
+	removed, err := c.evalEntries(ctx, removeScript, []string{c.queueKey}, []interface{}{depth}, entries)
 	if err != nil {
 		stored := 0
 		for _, entry := range entries {
@@ -703,11 +737,9 @@ func (c *RedisQueueConsumer) removeEntries(ctx context.Context, entries []*queue
 		}
 		return err
 	}
-	removed, _ := reply.([]interface{})
 	for i, entry := range entries {
-		entry.gone = true
 		if entry.reason != "" {
-			c.logUnreadable(entry, slices.Contains(removed, interface{}(int64(i))), nil)
+			c.logUnreadable(entry, removed[i], nil)
 		}
 	}
 	return nil
@@ -720,23 +752,24 @@ func (c *RedisQueueConsumer) removeOversized(ctx context.Context, entry *queueEn
 	return err
 }
 
-func (c *RedisQueueConsumer) moveToDeadLetters(ctx context.Context, entry *queueEntry, depth int) error {
+func (c *RedisQueueConsumer) moveToDeadLetters(ctx context.Context, entries []*queueEntry, depth int) error {
 	var ttl int64 // whole seconds, rounded up; 0 sets none
 	if c.deadLetterTTL > 0 {
 		ttl = int64(1 + (c.deadLetterTTL-1)/time.Second)
 	}
-	attrs := []any{"event_id", entry.id, "reason", entry.reason, "dead_letter_key", c.deadLetterKey}
-	moved, err := c.redisClient.Eval(ctx, deadLetterScript, []string{c.queueKey, c.deadLetterKey}, depth, entry.raw, ttl)
-	entry.gone = err == nil
-	switch {
-	case err != nil:
-		if !entry.known {
-			c.log.Error("redis queue consumer: event could not be moved to dead-letter list, it stays in the queue", append(attrs, "error", err)...)
+	moved, err := c.evalEntries(ctx, deadLetterScript, []string{c.queueKey, c.deadLetterKey}, []interface{}{depth, ttl}, entries)
+	for i, entry := range entries {
+		attrs := []any{"event_id", entry.id, "reason", entry.reason, "dead_letter_key", c.deadLetterKey}
+		switch {
+		case err != nil:
+			if !entry.known {
+				c.log.Error("redis queue consumer: event could not be moved to dead-letter list, it stays in the queue", append(attrs, "error", err)...)
+			}
+		case moved[i]:
+			c.log.Error("redis queue consumer: event moved to dead-letter list", attrs...)
+		default: // by another consumer, or by this one, but the answer was lost
+			c.log.Error("redis queue consumer: refused event had already left the queue", attrs...)
 		}
-	case moved == int64(0): // by another consumer, or by this one, but the answer was lost
-		c.log.Error("redis queue consumer: refused event had already left the queue", attrs...)
-	default:
-		c.log.Error("redis queue consumer: event moved to dead-letter list", attrs...)
 	}
 	return err
 }

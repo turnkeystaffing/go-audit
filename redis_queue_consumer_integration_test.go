@@ -336,6 +336,15 @@ func TestRedisQueueConsumer_Integration_ReadAndRemoveScripts(t *testing.T) {
 	require.NoError(t, k.raw.LPush(ctx, k.queue, "other").Err())
 	assert.Zero(t, removeOversized(9, "large"), "a second time it removes nothing else of that size")
 	assert.Equal(t, []string{"b", "a", "d", "other"}, k.oldestFirst(t, k.queue))
+
+	// The hash tells large entries apart by both their ends.
+	require.NoError(t, k.raw.Del(ctx, k.queue).Err())
+	large := strings.Repeat("s", 100<<10) + strings.Repeat("e", 100<<10)
+	otherEnd, otherStart := large[:len(large)-1]+"x", "x"+large[1:]
+	require.NoError(t, k.raw.LPush(ctx, k.queue, otherEnd, otherStart, large).Err())
+	assert.Equal(t, []interface{}{[]interface{}{int64(len(large)), oversizedHash(large)}}, read(2, 1, 100, 4))
+	assert.Equal(t, 1, removeOversized(3, large))
+	assert.Equal(t, []string{otherEnd, otherStart}, k.oldestFirst(t, k.queue))
 }
 
 // AC-3: a move that fails leaves the entry in the queue and never puts it in the dead-letter list
@@ -353,19 +362,23 @@ func TestRedisQueueConsumer_Integration_DeadLetterScript(t *testing.T) {
 		t.Cleanup(func() { _ = client.Close(); k.raw.Do(ctx, "ACL", "DELUSER", user) })
 		return client
 	}
+	// move runs the script; it answers which of the entries it has moved.
+	move := func(client redis.Scripter, k sharedKeyRedis, depth, ttl int, entries ...interface{}) *redis.Cmd {
+		return client.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, append([]interface{}{depth, ttl}, entries...)...)
+	}
 	for _, denied := range []string{"expire", "lpush", "lrem", "lpos"} {
 		t.Run(denied+" fails", func(t *testing.T) {
 			k := newSharedKeyRedis(t, 0)
 			require.NoError(t, k.raw.LPush(ctx, k.queue, "first", "bad", "last").Err())
 			client := limited(t, k, denied)
 			for range 2 {
-				require.Error(t, client.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Err())
+				require.Error(t, move(client, k, 9, 60, "bad").Err())
 				assert.Equal(t, []string{"first", "bad", "last"}, k.oldestFirst(t, k.queue), "the entry stays")
 				assert.Empty(t, k.oldestFirst(t, k.dead), "and nothing is half done")
 			}
-			moved, err := k.raw.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Int()
+			moved, err := move(k.raw, k, 9, 60, "bad").Slice()
 			require.NoError(t, err)
-			assert.Equal(t, 1, moved, "it works again")
+			assert.Equal(t, []interface{}{int64(0)}, moved, "it works again")
 			assert.Equal(t, []string{"first", "last"}, k.oldestFirst(t, k.queue))
 			assert.Equal(t, []string{"bad"}, k.oldestFirst(t, k.dead), "once")
 			assert.Equal(t, time.Minute, k.raw.TTL(ctx, k.dead).Val().Round(time.Second))
@@ -375,9 +388,9 @@ func TestRedisQueueConsumer_Integration_DeadLetterScript(t *testing.T) {
 	t.Run("already moved by another instance", func(t *testing.T) {
 		k := newSharedKeyRedis(t, 0)
 		require.NoError(t, k.raw.LPush(ctx, k.queue, "other").Err())
-		moved, err := k.raw.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Int()
+		moved, err := move(k.raw, k, 9, 60, "bad").Slice()
 		require.NoError(t, err)
-		assert.Zero(t, moved)
+		assert.Empty(t, moved)
 		assert.Empty(t, k.oldestFirst(t, k.dead))
 	})
 
@@ -387,9 +400,9 @@ func TestRedisQueueConsumer_Integration_DeadLetterScript(t *testing.T) {
 			require.NoError(t, k.raw.LPush(ctx, k.queue, "bad").Err())
 			require.NoError(t, k.raw.LPush(ctx, k.dead, "older").Err())
 			client := limited(t, k, denied)
-			require.Error(t, client.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Err())
+			require.Error(t, move(client, k, 9, 60, "bad").Err())
 			require.NoError(t, k.raw.Expire(ctx, k.dead, 30*time.Second).Err())
-			require.Error(t, client.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Err())
+			require.Error(t, move(client, k, 9, 60, "bad").Err())
 			assert.LessOrEqual(t, k.raw.TTL(ctx, k.dead).Val(), 30*time.Second, "a failed retry doesn't renew the TTL")
 		})
 	}
@@ -398,7 +411,7 @@ func TestRedisQueueConsumer_Integration_DeadLetterScript(t *testing.T) {
 		k := newSharedKeyRedis(t, 0)
 		require.NoError(t, k.raw.LPush(ctx, k.queue, "bad").Err())
 		require.NoError(t, k.raw.LPush(ctx, k.dead, "older").Err())
-		require.Error(t, limited(t, k, "expire").Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Err())
+		require.Error(t, move(limited(t, k, "expire"), k, 9, 60, "bad").Err())
 		assert.Equal(t, []string{"older"}, k.oldestFirst(t, k.dead))
 		assert.Equal(t, []string{"bad"}, k.oldestFirst(t, k.queue), "the entry stays")
 	})
@@ -411,7 +424,7 @@ func TestRedisQueueConsumer_Integration_DeadLetterScript(t *testing.T) {
 				if older != nil {
 					require.NoError(t, k.raw.LPush(ctx, k.dead, older...).Err())
 				}
-				require.Error(t, limited(t, k, "expire", "lrem").Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Err())
+				require.Error(t, move(limited(t, k, "expire", "lrem"), k, 9, 60, "bad").Err())
 				assert.NotContains(t, k.oldestFirst(t, k.dead), "bad")
 			})
 		}
@@ -420,7 +433,7 @@ func TestRedisQueueConsumer_Integration_DeadLetterScript(t *testing.T) {
 	t.Run("without a TTL, no expire permission is needed", func(t *testing.T) {
 		k := newSharedKeyRedis(t, 0)
 		require.NoError(t, k.raw.LPush(ctx, k.queue, "bad").Err())
-		require.NoError(t, limited(t, k, "expire").Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 0).Err())
+		require.NoError(t, move(limited(t, k, "expire"), k, 9, 0, "bad").Err())
 		assert.Equal(t, []string{"bad"}, k.oldestFirst(t, k.dead))
 	})
 
@@ -433,7 +446,7 @@ func TestRedisQueueConsumer_Integration_DeadLetterScript(t *testing.T) {
 		require.NoError(t, k.raw.LPush(ctx, k.queue, "bad").Err())
 		require.NoError(t, k.raw.LPush(ctx, k.dead, "bad").Err())
 		require.NoError(t, k.raw.LPush(ctx, k.dead, newer...).Err())
-		require.NoError(t, k.raw.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Err())
+		require.NoError(t, move(k.raw, k, 9, 60, "bad").Err())
 		assert.Equal(t, int64(5_001), k.raw.LLen(ctx, k.dead).Val(), "not added twice")
 		assert.Zero(t, k.raw.LLen(ctx, k.queue).Val())
 	})
@@ -441,24 +454,28 @@ func TestRedisQueueConsumer_Integration_DeadLetterScript(t *testing.T) {
 	t.Run("the oldest entry, and not beyond the depth", func(t *testing.T) {
 		k := newSharedKeyRedis(t, 0)
 		require.NoError(t, k.raw.LPush(ctx, k.queue, "bad", "other", "bad", "deep").Err())
-		move := func(depth int, value string) int {
-			moved, err := k.raw.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, depth, value, 60).Int()
+		moved := func(depth int, entries ...interface{}) []interface{} {
+			reply, err := move(k.raw, k, depth, 60, entries...).Slice()
 			require.NoError(t, err)
-			return moved
+			return reply
 		}
-		assert.Zero(t, move(3, "deep"))
-		assert.Equal(t, 1, move(3, "bad"))
+		assert.Empty(t, moved(3, "deep"))
+		assert.Equal(t, []interface{}{int64(0)}, moved(3, "bad"))
 		assert.Equal(t, []string{"other", "bad", "deep"}, k.oldestFirst(t, k.queue))
-		assert.Equal(t, 1, move(2, "bad"), "the same event again only leaves the queue")
+		assert.Equal(t, []interface{}{int64(0)}, moved(2, "bad"), "the same event again only leaves the queue")
 		assert.Equal(t, []string{"other", "deep"}, k.oldestFirst(t, k.queue))
 		assert.Equal(t, []string{"bad"}, k.oldestFirst(t, k.dead))
+
+		assert.Equal(t, []interface{}{int64(0), int64(2)}, moved(2, "other", "gone", "deep"), "several at once")
+		assert.Empty(t, k.oldestFirst(t, k.queue))
+		assert.Equal(t, []string{"bad", "other", "deep"}, k.oldestFirst(t, k.dead), "oldest first")
 	})
 
 	t.Run("a repeat in a list without an expiry gives it one", func(t *testing.T) {
 		k := newSharedKeyRedis(t, 0)
 		require.NoError(t, k.raw.LPush(ctx, k.queue, "bad").Err())
 		require.NoError(t, k.raw.LPush(ctx, k.dead, "bad").Err())
-		require.NoError(t, k.raw.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Err())
+		require.NoError(t, move(k.raw, k, 9, 60, "bad").Err())
 		assert.Equal(t, []string{"bad"}, k.oldestFirst(t, k.dead))
 		assert.Equal(t, time.Minute, k.raw.TTL(ctx, k.dead).Val().Round(time.Second))
 	})
@@ -466,7 +483,7 @@ func TestRedisQueueConsumer_Integration_DeadLetterScript(t *testing.T) {
 	t.Run("no TTL", func(t *testing.T) {
 		k := newSharedKeyRedis(t, 0)
 		require.NoError(t, k.raw.LPush(ctx, k.queue, "bad").Err())
-		require.NoError(t, k.raw.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 0).Err())
+		require.NoError(t, move(k.raw, k, 9, 0, "bad").Err())
 		assert.Equal(t, time.Duration(-1), k.raw.TTL(ctx, k.dead).Val(), "no expiry")
 	})
 }

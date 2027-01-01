@@ -5,8 +5,8 @@ import (
 	"crypto/sha1"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -138,7 +138,6 @@ type listRedis struct {
 	lists map[string][]string // newest first, as LPUSH leaves them
 	ttls  map[string]time.Duration
 	errs  map[string]error         // by script: its Eval fails and changes nothing
-	bad   string                   // an Eval that is sent an entry with this text fails and changes nothing
 	hangs map[string]bool          // by script, "" for all: Redis doesn't answer, so an Eval waits until its context ends
 	delay time.Duration            // how long each Eval takes
 	twice map[string]bool          // by script: an Eval runs twice, as when the client sends it again after a lost answer
@@ -277,7 +276,10 @@ func (c *listRedis) Eval(ctx context.Context, script string, keys []string, args
 		sent += len(entry)
 	}
 	if c.sends > 0 && sent > c.sends {
-		wait = time.Hour
+		c.mu.Unlock()
+		time.Sleep(3 * time.Second)
+		c.mu.Lock()
+		return nil, os.ErrDeadlineExceeded // the client's own write timeout
 	}
 	if c.hangs[""] || c.hangs[script] || script == readOldestScript && c.reads > 0 && min(args[1].(int), len(c.lists[keys[0]])-args[0].(int)) > c.reads {
 		wait = time.Hour
@@ -295,11 +297,6 @@ func (c *listRedis) Eval(ctx context.Context, script string, keys []string, args
 	}
 	if err := c.errs[script]; err != nil {
 		return nil, err
-	}
-	for _, arg := range args {
-		if entry, _ := arg.(string); c.bad != "" && strings.Contains(entry, c.bad) {
-			return nil, errRedis
-		}
 	}
 	reply, err := c.run(script, keys, args)
 	if c.twice[script] {
@@ -351,17 +348,22 @@ func (c *listRedis) run(script string, keys []string, args []interface{}) (inter
 		}
 		return int64(0), nil
 	case deadLetterScript:
-		depth, value, ttl := args[0].(int), args[1].(string), args[2].(int64)
-		if c.find(queue, value, depth) < 0 {
-			return int64(0), nil
-		}
-		if !slices.Contains(c.lists[keys[1]], value) {
-			c.push(keys[1], value)
+		depth, ttl, moved := args[0].(int), args[1].(int64), []interface{}{}
+		for i, arg := range args[2:] {
+			value := arg.(string)
+			if c.find(queue, value, depth) < 0 {
+				continue
+			}
+			if !slices.Contains(c.lists[keys[1]], value) {
+				c.push(keys[1], value)
+			}
 			if ttl > 0 {
 				c.ttls[keys[1]] = time.Duration(ttl) * time.Second
 			}
+			c.removeOldest(queue, value)
+			moved = append(moved, int64(i))
 		}
-		return c.removeOldest(queue, value), nil
+		return moved, nil
 	}
 	return nil, errors.New("unexpected script")
 }
