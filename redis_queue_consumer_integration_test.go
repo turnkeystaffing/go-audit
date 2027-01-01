@@ -317,7 +317,8 @@ func TestRedisQueueConsumer_Integration_ReadAndRemoveScripts(t *testing.T) {
 	assert.Equal(t, []interface{}{"a", "b", "c"}, read(0, 3, 100, 10), "oldest first")
 	assert.Equal(t, []interface{}{"c", "a", "large", "d"}, read(2, 10, 100, 10), "behind the two oldest")
 	assert.Equal(t, []interface{}{"a", "b"}, read(0, 10, 2, 1), "up to the size")
-	assert.Equal(t, []interface{}{"a", []interface{}{int64(5), sha1Hex("large")}}, read(3, 10, 100, 4), "an entry over the limit ends the batch, as its length and hash")
+	assert.Equal(t, []interface{}{"a"}, read(3, 10, 100, 4), "an entry over the limit ends the batch")
+	assert.Equal(t, []interface{}{[]interface{}{int64(5), oversizedHash("large")}}, read(4, 10, 100, 4), "and is a batch of its own, as its length and hash")
 	assert.Equal(t, []interface{}{"a", "large", "d"}, read(3, 10, 100, 5), "an entry of exactly the limit is not over it")
 	assert.Empty(t, read(6, 10, 100, 10), "behind the end")
 	assert.Equal(t, []string{"a", "b", "c", "a", "large", "d"}, k.oldestFirst(t, k.queue), "reading removes nothing")
@@ -326,7 +327,7 @@ func TestRedisQueueConsumer_Integration_ReadAndRemoveScripts(t *testing.T) {
 	assert.Equal(t, []string{"b", "a", "large", "d"}, k.oldestFirst(t, k.queue), "one entry for each value, the oldest")
 
 	removeOversized := func(depth int, entry string) int {
-		removed, err := k.raw.Eval(ctx, removeOversizedScript, []string{k.queue}, depth, len(entry), sha1Hex(entry)).Int()
+		removed, err := k.raw.Eval(ctx, removeOversizedScript, []string{k.queue}, depth, len(entry), oversizedHash(entry)).Int()
 		require.NoError(t, err)
 		return removed
 	}
@@ -453,6 +454,15 @@ func TestRedisQueueConsumer_Integration_DeadLetterScript(t *testing.T) {
 		assert.Equal(t, []string{"bad"}, k.oldestFirst(t, k.dead))
 	})
 
+	t.Run("a repeat in a list without an expiry gives it one", func(t *testing.T) {
+		k := newSharedKeyRedis(t, 0)
+		require.NoError(t, k.raw.LPush(ctx, k.queue, "bad").Err())
+		require.NoError(t, k.raw.LPush(ctx, k.dead, "bad").Err())
+		require.NoError(t, k.raw.Eval(ctx, deadLetterScript, []string{k.queue, k.dead}, 9, "bad", 60).Err())
+		assert.Equal(t, []string{"bad"}, k.oldestFirst(t, k.dead))
+		assert.Equal(t, time.Minute, k.raw.TTL(ctx, k.dead).Val().Round(time.Second))
+	})
+
 	t.Run("no TTL", func(t *testing.T) {
 		k := newSharedKeyRedis(t, 0)
 		require.NoError(t, k.raw.LPush(ctx, k.queue, "bad").Err())
@@ -527,7 +537,7 @@ func TestRedisQueueConsumer_Integration_HugeEntry(t *testing.T) {
 
 	reply, err := consumer.readOldest(ctx, 0, maxBatchEvents)
 	require.NoError(t, err)
-	assert.Equal(t, []interface{}{[]interface{}{int64(20 << 20), sha1Hex(strings.Repeat("x", 20<<20))}}, reply, "only its length and hash are sent")
+	assert.Equal(t, []interface{}{[]interface{}{int64(20 << 20), oversizedHash(strings.Repeat("x", 20<<20))}}, reply, "only its length and hash are sent")
 
 	require.NoError(t, consumer.Start(ctx))
 	require.Eventually(t, func() bool { return k.raw.LLen(ctx, k.queue).Val() == 0 }, 10*time.Second, 50*time.Millisecond)

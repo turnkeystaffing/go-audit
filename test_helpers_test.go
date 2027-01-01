@@ -143,6 +143,8 @@ type listRedis struct {
 	delay time.Duration            // how long each Eval takes
 	twice map[string]bool          // by script: an Eval runs twice, as when the client sends it again after a lost answer
 	reads int                      // when set, a read that would return more entries isn't answered in time
+	nth   int                      // when set, every nth read fails
+	sends int                      // when set, an Eval that is sent more bytes of entries isn't answered in time
 	last  time.Time                // when the last Eval started
 	gap   time.Duration            // the longest time between two
 	lost  map[string]error         // by script: its Eval does its work and then fails
@@ -266,7 +268,17 @@ func (c *listRedis) Eval(ctx context.Context, script string, keys []string, args
 	if deadline, ok := ctx.Deadline(); ok {
 		c.limit[script] = time.Until(deadline)
 	}
-	wait := c.delay
+	if c.nth > 0 && script == readOldestScript && c.evals[script]%c.nth == 0 {
+		return nil, errRedis
+	}
+	wait, sent := c.delay, 0
+	for _, arg := range args {
+		entry, _ := arg.(string)
+		sent += len(entry)
+	}
+	if c.sends > 0 && sent > c.sends {
+		wait = time.Hour
+	}
 	if c.hangs[""] || c.hangs[script] || script == readOldestScript && c.reads > 0 && min(args[1].(int), len(c.lists[keys[0]])-args[0].(int)) > c.reads {
 		wait = time.Hour
 	}
@@ -310,7 +322,10 @@ func (c *listRedis) run(script string, keys []string, args []interface{}) (inter
 		list, entries, size := c.lists[queue], []interface{}{}, 0
 		for i := len(list) - 1 - skip; i >= 0 && len(entries) < count; i-- {
 			if len(list[i]) > maxSize {
-				return append(entries, []interface{}{int64(len(list[i])), sha1Hex(list[i])}), nil
+				if len(entries) == 0 {
+					entries = append(entries, []interface{}{int64(len(list[i])), oversizedHash(list[i])})
+				}
+				return entries, nil
 			}
 			if size += len(list[i]); size > maxBytes {
 				break
@@ -329,7 +344,7 @@ func (c *listRedis) run(script string, keys []string, args []interface{}) (inter
 		return removed, nil
 	case removeOversizedScript:
 		for i := len(c.lists[queue]) - 1; i >= max(0, len(c.lists[queue])-args[0].(int)); i-- {
-			if entry := c.lists[queue][i]; len(entry) == args[1].(int) && sha1Hex(entry) == args[2].(string) {
+			if entry := c.lists[queue][i]; len(entry) == args[1].(int) && oversizedHash(entry) == args[2].(string) {
 				c.lists[queue] = slices.Delete(c.lists[queue], i, i+1)
 				return int64(1), nil
 			}
@@ -351,4 +366,8 @@ func (c *listRedis) run(script string, keys []string, args []interface{}) (inter
 	return nil, errors.New("unexpected script")
 }
 
-func sha1Hex(s string) string { return fmt.Sprintf("%x", sha1.Sum([]byte(s))) }
+// oversizedHash is what the scripts call hash.
+func oversizedHash(entry string) string {
+	const part = 64 << 10
+	return fmt.Sprintf("%x", sha1.Sum([]byte(entry[:min(part, len(entry))]+entry[max(0, len(entry)-part):])))
+}

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -113,7 +115,8 @@ func (s faultyStore) Store(ctx context.Context, events []*AuditEvent) ([]int, er
 
 // Whatever fails, in any combination, with one or two consumers: once everything works again the queue
 // is empty within a minute, each valid event is stored once, and each refused one is in the
-// dead-letter list once. A failing seed is named, and fails every time.
+// dead-letter list once. A failing seed is named, and has the same entries and the same odds each time;
+// with two consumers, which of them runs first at the same moment can still differ.
 func TestRedisQueueConsumer_RandomFailures(t *testing.T) {
 	seeds := 150
 	if n, err := strconv.Atoi(os.Getenv(randomSeedsEnv)); err == nil {
@@ -174,7 +177,11 @@ func runRandomFailures(t *testing.T, random *rand.Rand) {
 	}
 	for range 1 + random.Intn(5) {
 		odds := map[string][]float64{}
-		for call, kinds := range map[string]int{readOldestScript: 6, removeScript: 6, removeOversizedScript: 6, deadLetterScript: 6, "store": 3} {
+		for _, call := range []string{readOldestScript, removeScript, removeOversizedScript, deadLetterScript, "store"} {
+			kinds := 6
+			if call == "store" {
+				kinds = 3
+			}
 			odds[call] = make([]float64, kinds)
 			switch random.Intn(4) {
 			case 0: // it works
@@ -201,9 +208,5 @@ func runRandomFailures(t *testing.T, random *rand.Rand) {
 	for _, event := range stored {
 		assert.True(t, valid[event.ID])
 	}
-	dead := client.GetListData(DefaultFallbackDeadLetterKey)
-	assert.Len(t, dead, len(refused))
-	for _, entry := range dead {
-		assert.True(t, refused[entry])
-	}
+	assert.ElementsMatch(t, slices.Collect(maps.Keys(refused)), client.GetListData(DefaultFallbackDeadLetterKey))
 }

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"runtime/debug"
 	"slices"
 	"sync/atomic"
@@ -34,28 +33,38 @@ const (
 	maxBatchBytes  = 4 << 20
 )
 
+// slowBatchBytes is the size from which a batch that couldn't be taken off the queue in time may just
+// be too large to send, so the next one is smaller. With less, it is Redis that doesn't answer.
+const slowBatchBytes = 256 << 10
+
 // queueCommandTimeout is the deadline of each read of the queue, and of all the commands together that
 // take the entries of one batch off it. A client without ContextTimeoutEnabled (the default) still
 // waits for a command that has started until its own read timeout.
 const queueCommandTimeout = 5 * time.Second
 
 // Entries that couldn't leave the queue are tried again every retryInterval, or as soon as all of them
-// have been tried when that takes longer. After retryTurn of it, a batch of new events is stored first.
+// have been tried when that takes longer. When there are new events to store too, each gets turnLength
+// before the other goes on.
 const (
 	retryInterval = 10 * time.Second
-	retryTurn     = 5 * time.Second
+	turnLength    = 5 * time.Second
 )
+
+// hashFunction identifies an entry that is too large to be sent, together with its length. It reads
+// only both ends: hashing 512 MB could take longer than the client waits.
+const hashFunction = `local function hash(entry) return redis.sha1hex(string.sub(entry, 1, 65536) .. string.sub(entry, -65536)) end
+`
 
 // readOldestScript returns the oldest entries of the queue KEYS[1], oldest first, and leaves them in
 // it. ARGV: how many of the oldest to skip, how many to return, how many bytes they may have
-// together, and the size limit of one entry. An entry over that limit is returned as its length and
-// SHA-1 and ends the batch: sending it could take longer than the client waits, on every try.
-const readOldestScript = `local entries, size = {}, 0
+// together, and the size limit of one entry. An entry over that limit is a batch of its own, returned
+// as its length and hash: sending it could take longer than the client waits, on every try.
+const readOldestScript = hashFunction + `local entries, size = {}, 0
 for i = 1, tonumber(ARGV[2]) do
   local entry = redis.call('LINDEX', KEYS[1], -(ARGV[1] + i))
   if not entry then break end
   if #entry > tonumber(ARGV[4]) then
-    entries[i] = {#entry, redis.sha1hex(entry)}
+    if i == 1 then entries[1] = {#entry, hash(entry)} end
     break
   end
   size = size + #entry
@@ -79,12 +88,12 @@ for i = 2, #ARGV do
 end
 return removed`
 
-// removeOversizedScript removes the entry of ARGV[2] bytes with the SHA-1 ARGV[3] from the queue
-// KEYS[1], down to the depth ARGV[1]. It returns 1, or 0 without such an entry: when the client sends it
-// again after a lost answer, it removes nothing else.
-const removeOversizedScript = `for i = tonumber(ARGV[1]), 1, -1 do
+// removeOversizedScript removes the entry of ARGV[2] bytes with the hash ARGV[3] from the queue KEYS[1],
+// down to the depth ARGV[1]. It returns 1, or 0 without such an entry: when the client sends it again
+// after a lost answer, it removes nothing else than a second entry with the same content.
+const removeOversizedScript = hashFunction + `for i = tonumber(ARGV[1]), 1, -1 do
   local entry = redis.call('LINDEX', KEYS[1], -i)
-  if entry and #entry == tonumber(ARGV[2]) and redis.sha1hex(entry) == ARGV[3] then
+  if entry and #entry == tonumber(ARGV[2]) and hash(entry) == ARGV[3] then
     return redis.call('LREM', KEYS[1], -1, entry)
   end
 end
@@ -106,8 +115,8 @@ end
 if not redis.call('LPOS', KEYS[1], ARGV[2], 'RANK', -1, 'MAXLEN', ARGV[1]) then return 0 end
 if not redis.call('LPOS', KEYS[2], ARGV[2], 'MAXLEN', 10000) then
   redis.call('LPUSH', KEYS[2], ARGV[2])
-  if ttl > 0 then redis.call('EXPIRE', KEYS[2], ttl) end
 end
+if ttl > 0 then redis.call('EXPIRE', KEYS[2], ttl) end
 return redis.call('LREM', KEYS[1], -1, ARGV[2])`
 
 // EventStore stores queued events for RedisQueueConsumer.
@@ -282,7 +291,8 @@ func (c *RedisQueueConsumer) runLoop(ctx context.Context) {
 		queue             = newQueueState()
 		consecutiveErrors int
 		storeAt           time.Time // when to store the next batch
-		storedAt          time.Time // when the last one ended
+		retrying          bool      // whose turn it is when there is both to do
+		turnEnds          time.Time
 	)
 	for {
 		select {
@@ -296,8 +306,13 @@ func (c *RedisQueueConsumer) runLoop(ctx context.Context) {
 		}
 
 		now := time.Now()
-		canStore := !now.Before(storeAt)
-		if queue.reach > 0 && !now.Before(queue.retryAt) && !(canStore && now.Sub(storedAt) >= retryTurn) {
+		canStore, canRetry := !now.Before(storeAt), queue.reach > 0 && !now.Before(queue.retryAt)
+		if !canStore || !canRetry {
+			retrying, turnEnds = canRetry, now // the other one is next, as soon as it can
+		} else if !now.Before(turnEnds) {
+			retrying, turnEnds = !retrying, now.Add(turnLength)
+		}
+		if retrying {
 			if c.retryBatch(ctx, queue) {
 				storeAt = time.Time{} // it found an entry to store
 			}
@@ -308,7 +323,6 @@ func (c *RedisQueueConsumer) runLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				continue // ends the loop
 			}
-			storedAt = time.Now()
 			switch {
 			case err != nil:
 				consecutiveErrors++
@@ -317,10 +331,10 @@ func (c *RedisQueueConsumer) runLoop(ctx context.Context) {
 					"error", err,
 					"consecutive_errors", consecutiveErrors,
 					"backoff", delay)
-				storeAt = storedAt.Add(delay)
+				storeAt = time.Now().Add(delay)
 			case !more:
 				consecutiveErrors = 0
-				storeAt = storedAt.Add(c.pollInterval)
+				storeAt = time.Now().Add(c.pollInterval)
 			default:
 				consecutiveErrors = 0
 			}
@@ -352,7 +366,7 @@ type fingerprint [sha256.Size]byte
 type queueEntry struct {
 	raw    string // empty when it is over the size limit
 	size   int
-	sha1   string // only of one over the size limit
+	hash   string // only of one over the size limit
 	key    fingerprint
 	reason string // why it can't be stored; empty when it is stored
 	id     string // the event ID of one for the dead-letter list
@@ -367,7 +381,7 @@ type stuckEntry struct {
 }
 
 // queueState is what the consumer knows about the queue. Two cursors go over it from the oldest entry
-// to the newest: next stores new events, and retry goes over the stuck entries behind it, again and
+// to the newest: next stores new events, and retry goes over the entries that are stuck, again and
 // again. Each keeps its place, so neither can hold the other up.
 //
 // A place is a number of older entries, and that is never certain: another consumer can remove some at
@@ -382,25 +396,22 @@ type queueState struct {
 	retry      int // how many entries are older than the next one to try again
 	retryLimit int // how many to try at once
 	retryAt    time.Time
+	readErrors int // how many reads of the retry cursor have failed in a row
 
 	reach int // no stuck entry has this many older ones, or more
 
-	// This pass of the retry cursor:
+	// A pass is one way of the retry cursor over the stuck entries.
+	passing bool
 	pass    int // its number
 	started time.Time
+	end     int   // what reach was at its start: entries that get stuck meanwhile are for the next one
 	found   int   // what reach is, going by the entries it has found
-	missed  int   // how many entries are older than the first it found that isn't known
 	failed  int   // how many still couldn't leave the queue
 	failure error // the last reason
 }
 
 func newQueueState() *queueState {
-	return &queueState{
-		stuck:      map[fingerprint]stuckEntry{},
-		storeLimit: maxBatchEvents,
-		retryLimit: maxBatchEvents,
-		missed:     math.MaxInt,
-	}
+	return &queueState{stuck: map[fingerprint]stuckEntry{}, storeLimit: maxBatchEvents, retryLimit: maxBatchEvents}
 }
 
 // entry turns an answer of readOldest into an entry.
@@ -411,8 +422,8 @@ func (q *queueState) entry(reply interface{}) *queueEntry {
 	} else if oversized, ok := reply.([]interface{}); ok && len(oversized) == 2 {
 		size, _ := oversized[0].(int64)
 		entry.size = int(size)
-		entry.sha1, _ = oversized[1].(string)
-		entry.key = sha256.Sum256([]byte(entry.sha1))
+		entry.hash, _ = oversized[1].(string)
+		entry.key = sha256.Sum256([]byte(entry.hash))
 		entry.reason = fmt.Sprintf("over the size limit of %d bytes", maxQueuedEventSize)
 	}
 	if known, ok := q.stuck[entry.key]; ok {
@@ -421,18 +432,16 @@ func (q *queueState) entry(reply interface{}) *queueEntry {
 	return entry
 }
 
-// goBehind moves a cursor behind the entries that were read there. Each that is gone moves the places
-// behind it up by one.
-func (q *queueState) goBehind(cursor *int, entries []*queueEntry) {
-	for _, entry := range entries {
-		if !entry.gone {
-			*cursor++
-			continue
-		}
-		for _, place := range []*int{&q.next, &q.retry, &q.reach, &q.found, &q.missed} {
-			if *place > *cursor {
-				*place--
-			}
+// goBehind moves a cursor behind the entry that was read there. One that is gone moves the places
+// behind it up by one instead.
+func (q *queueState) goBehind(cursor *int, entry *queueEntry) {
+	if !entry.gone {
+		*cursor++
+		return
+	}
+	for _, place := range []*int{&q.next, &q.retry, &q.reach, &q.end, &q.found} {
+		if *place > *cursor {
+			*place--
 		}
 	}
 }
@@ -446,18 +455,24 @@ func (q *queueState) remember(entry *queueEntry) {
 	q.stuck[entry.key] = stuckEntry{reason: entry.reason, id: entry.id, pass: q.pass}
 }
 
-// endPass ends a pass of the retry cursor. It forgets the entries that the pass didn't find: they have
-// left the queue.
+func (q *queueState) startPass() {
+	q.passing, q.started, q.end = true, time.Now(), q.reach
+	q.pass++
+	q.retry, q.found, q.failed, q.failure = 0, 0, 0, nil
+}
+
+// endPass ends a pass. It forgets the entries that neither this pass nor the last one found: they have
+// left the queue. One pass alone can miss an entry: when an answer was lost, it has moved up.
 func (q *queueState) endPass() {
 	for key, entry := range q.stuck {
-		if entry.pass != q.pass {
+		if entry.pass < q.pass-1 {
 			delete(q.stuck, key)
 		}
 	}
-	q.next = min(q.next, q.missed)
-	q.reach = max(q.found, q.next)
-	q.retry, q.retryAt = 0, q.started.Add(retryInterval)
-	q.found, q.missed, q.failed, q.failure = 0, math.MaxInt, 0, nil
+	if q.reach <= q.end { // nothing got stuck meanwhile
+		q.reach = max(q.found, q.next)
+	}
+	q.passing, q.retryAt = false, q.started.Add(retryInterval)
 }
 
 // fewer is the next batch size after an error: the store, or the connection to Redis, may be too slow
@@ -509,26 +524,29 @@ func (c *RedisQueueConsumer) storeBatch(ctx context.Context, q *queueState) (mor
 	if q.reach == 0 {
 		q.retryAt = time.Now().Add(retryInterval)
 	}
-	q.goBehind(&q.next, entries)
+	for _, entry := range entries {
+		q.goBehind(&q.next, entry)
+	}
 	q.reach = max(q.reach, q.next)
 	return true, nil
 }
 
-// retryBatch tries again to take the next stuck entries off the queue. It returns true when the pass
-// has ended and has found an entry that has to be stored first.
-func (c *RedisQueueConsumer) retryBatch(ctx context.Context, q *queueState) (missed bool) {
-	if q.retry == 0 { // nothing has stayed in this pass yet
-		q.pass++
-		q.started = time.Now()
+// retryBatch tries again to take the next stuck entries off the queue. It returns true when it has found
+// an entry that was passed over and has to be stored first.
+func (c *RedisQueueConsumer) retryBatch(ctx context.Context, q *queueState) (passedOver bool) {
+	if !q.passing {
+		q.startPass()
 	}
-	entries, err := c.readBatch(ctx, q, q.retry, q.reach-q.retry, &q.retryLimit)
+	entries, err := c.readBatch(ctx, q, q.retry, q.end-q.retry, &q.retryLimit)
 	if err != nil {
 		if ctx.Err() == nil {
 			c.log.Error("redis queue consumer: entries that can't leave the queue could not be read", "error", err)
 		}
-		q.retryAt = time.Now().Add(retryInterval)
+		q.retryAt = time.Now().Add(calcBackoff(time.Second, retryInterval, q.readErrors))
+		q.readErrors++
 		return false
 	}
+	q.readErrors = 0
 
 	var known []*queueEntry
 	for _, entry := range entries {
@@ -537,40 +555,53 @@ func (c *RedisQueueConsumer) retryBatch(ctx context.Context, q *queueState) (mis
 		}
 	}
 	err = c.takeOff(ctx, known, q.retry+len(entries))
-	for _, entry := range known {
-		q.remember(entry)
-		if !entry.gone {
-			q.failed, q.failure = q.failed+1, err
-		}
+	if isTimeout(err) && len(entries) > 1 && totalSize(known) > slowBatchBytes {
+		q.retryLimit = fewer(len(entries))
 	}
 	for _, entry := range entries {
-		q.goBehind(&q.retry, []*queueEntry{entry})
-		if entry.known && !entry.gone {
-			q.found = q.retry
-		} else if !entry.known {
-			q.missed = min(q.missed, q.retry-1)
+		switch {
+		case entry.known:
+			q.remember(entry)
+			if !entry.gone {
+				q.found = q.retry + 1
+				q.failed, q.failure = q.failed+1, err
+			}
+		case q.retry < q.next:
+			q.next, passedOver = q.retry, true
 		}
+		q.goBehind(&q.retry, entry)
 	}
+
 	if len(entries) == 0 { // the queue is shorter than it was
-		q.next = min(q.next, q.retry)
+		q.next, q.reach = min(q.next, q.retry), q.retry
 	}
-	if len(entries) > 0 && q.retry < q.reach {
-		return false
+	if len(entries) == 0 || q.retry >= q.end {
+		if q.failed > 0 {
+			c.log.Error("redis queue consumer: entries still can't leave the queue",
+				"entries", q.failed,
+				"error", q.failure)
+		}
+		q.endPass()
 	}
-	if q.failed > 0 {
-		c.log.Error("redis queue consumer: entries still can't leave the queue",
-			"entries", q.failed,
-			"error", q.failure)
+	return passedOver
+}
+
+func isTimeout(err error) bool {
+	var timeout interface{ Timeout() bool } // context.DeadlineExceeded, and the client's own timeouts
+	return errors.As(err, &timeout) && timeout.Timeout()
+}
+
+func totalSize(entries []*queueEntry) (n int) {
+	for _, entry := range entries {
+		n += entry.size
 	}
-	missed = q.missed < q.next
-	q.endPass()
-	return missed
+	return n
 }
 
 // parse returns the event of an entry that has to be stored. For any other it returns nil and sets the
 // reason, and the event ID of one for the dead-letter list.
 func (e *queueEntry) parse() *AuditEvent {
-	if e.sha1 != "" {
+	if e.hash != "" {
 		return nil
 	}
 	var event FinalAuditEvent
@@ -605,7 +636,7 @@ func (c *RedisQueueConsumer) readBatch(ctx context.Context, q *queueState, skip,
 }
 
 // readOldest returns the oldest entries behind the skipped ones, oldest first, and leaves them in
-// the queue: a string, or the length and the SHA-1 of an entry over the size limit.
+// the queue: a string, or the length and the hash of an entry over the size limit.
 func (c *RedisQueueConsumer) readOldest(ctx context.Context, skip, limit int) ([]interface{}, error) {
 	ctx, cancel := context.WithTimeout(ctx, queueCommandTimeout)
 	defer cancel()
@@ -625,35 +656,32 @@ func (c *RedisQueueConsumer) takeOff(ctx context.Context, entries []*queueEntry,
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queueCommandTimeout)
 	defer cancel()
 
-	var remove, dead, oversized []*queueEntry
+	var (
+		remove, dead []*queueEntry
+		err          error
+	)
 	for _, entry := range entries {
 		switch {
-		case entry.sha1 != "":
-			oversized = append(oversized, entry)
+		case entry.hash != "": // a batch of its own
+			err = c.removeOversized(ctx, entry, depth)
 		case entry.id != "":
 			dead = append(dead, entry)
 		default:
 			remove = append(remove, entry)
 		}
 	}
-	err := c.removeEntries(ctx, remove, depth)
+	if len(remove) > 0 {
+		err = c.removeEntries(ctx, remove, depth)
+	}
 	for _, entry := range dead {
 		if moveErr := c.moveToDeadLetters(ctx, entry, depth); moveErr != nil {
 			err = moveErr
-		}
-	}
-	for _, entry := range oversized { // last: one can be so large that its removal takes all the time
-		if removeErr := c.removeOversized(ctx, entry, depth); removeErr != nil {
-			err = removeErr
 		}
 	}
 	return err
 }
 
 func (c *RedisQueueConsumer) removeEntries(ctx context.Context, entries []*queueEntry, depth int) error {
-	if len(entries) == 0 {
-		return nil
-	}
 	args := []interface{}{depth}
 	for _, entry := range entries {
 		args = append(args, entry.raw)
@@ -686,7 +714,7 @@ func (c *RedisQueueConsumer) removeEntries(ctx context.Context, entries []*queue
 }
 
 func (c *RedisQueueConsumer) removeOversized(ctx context.Context, entry *queueEntry, depth int) error {
-	reply, err := c.redisClient.Eval(ctx, removeOversizedScript, []string{c.queueKey}, depth, entry.size, entry.sha1)
+	reply, err := c.redisClient.Eval(ctx, removeOversizedScript, []string{c.queueKey}, depth, entry.size, entry.hash)
 	entry.gone = err == nil
 	c.logUnreadable(entry, reply == int64(1), err)
 	return err
